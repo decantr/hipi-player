@@ -1,4 +1,4 @@
-use crate::config::Config;
+use crate::config::{Config, Dac};
 use crate::dac::{chooseCard, listCards, setLevel, Card, DEFAULT_LEVEL};
 use crate::mpd::{getField, musicDir, quote, stateFile, Error, Fields, Output, Server};
 use crate::sources::{linkSources, listAvailable};
@@ -63,6 +63,7 @@ pub enum Update {
 	Playing(Playing),
 	Cover(Vec<u8>),
 	Dacs { cards: Vec<Card>, current: Option<String> },
+	Switching(Option<String>),
 	Notice(String),
 }
 
@@ -158,8 +159,16 @@ impl<P: Fn(Update)> Worker<P> {
 
 	fn send(&mut self, arguments: &[&str]) -> Result<Fields, Error> {
 		if self.server.is_none() {
-			let output = self.current.as_ref().map_or(Output::Silent, self.outputFor);
-			self.server = Some(Server::start(&self.config.data_dir, self.port, &output)?);
+			let outputs: Vec<_> = self
+				.cards
+				.iter()
+				.map(|card| (card.id.clone(), (self.outputFor)(card)))
+				.collect();
+			let mut server = Server::start(&self.config.data_dir, self.port, &outputs)?;
+			if let Some(card) = &self.current {
+				server.useOutput(&card.id)?;
+			}
+			self.server = Some(server);
 			self.startUpdate()?;
 		}
 		let server = self.server.as_mut().expect("server was started above");
@@ -200,7 +209,7 @@ impl<P: Fn(Update)> Worker<P> {
 			self.lost_since = None;
 		}
 
-		let cards = listCards(&self.asound);
+		let cards = self.listNamedCards();
 		if cards != self.cards {
 			self.cards = cards;
 			self.publishDacs();
@@ -210,28 +219,75 @@ impl<P: Fn(Update)> Worker<P> {
 			.as_ref()
 			.is_some_and(|current| self.cards.contains(current));
 		if !(is_connected && self.playing.is_playing) {
-			let chosen = chooseCard(&self.cards, self.picked.as_deref(), &self.config.dacs).cloned();
+			let preferred: Vec<_> = self.config.dacs.iter().map(|dac| dac.id.clone()).collect();
+			let chosen = chooseCard(&self.cards, self.picked.as_deref(), &preferred).cloned();
 			self.useCard(chosen, false);
 		}
+		self.prepareNewCards();
+	}
+
+	// MPD only learns about a new DAC when it starts, so do that before someone picks it
+	fn prepareNewCards(&mut self) {
+		let has_new_card = self
+			.server
+			.as_ref()
+			.is_some_and(|server| self.cards.iter().any(|card| !server.hasOutput(&card.id)));
+		if has_new_card && !self.playing.is_playing {
+			self.stopServer();
+		}
+	}
+
+	fn listNamedCards(&self) -> Vec<Card> {
+		let mut cards = listCards(&self.asound);
+		for card in &mut cards {
+			if let Some(name) = self.findDac(&card.id).and_then(|dac| dac.name.as_ref()) {
+				card.name = name.clone();
+			}
+		}
+		cards
+	}
+
+	fn findDac(&self, id: &str) -> Option<&Dac> {
+		self.config.dacs.iter().find(|dac| dac.id == id)
 	}
 
 	fn useCard(&mut self, card: Option<Card>, resume: bool) {
 		if card == self.current {
 			return;
 		}
+		(self.publish)(Update::Switching(card.as_ref().map(|card| card.id.clone())));
 		self.current = card;
-		self.stopServer();
 		self.setVolume();
-		if resume {
-			let result = self.send(&["pause", "0"]).map(|_| ());
-			self.report(result);
-		}
+		let result = self.moveOutput(resume);
+		self.report(result);
 		self.publishDacs();
+		(self.publish)(Update::Switching(None));
+	}
+
+	fn moveOutput(&mut self, resume: bool) -> Result<(), Error> {
+		if self.server.is_some() && !resume {
+			self.send(&["pause", "1"])?;
+			self.send(&["clearerror"])?;
+		}
+		let Some(id) = self.current.as_ref().map(|card| card.id.clone()) else {
+			return Ok(());
+		};
+		match self.server.as_mut() {
+			Some(server) if server.hasOutput(&id) => server.useOutput(&id)?,
+			_ => self.stopServer(),
+		}
+		if resume {
+			self.send(&["pause", "0"])?;
+		}
+		Ok(())
 	}
 
 	fn setVolume(&self) {
 		if let Some(Output::Alsa(id)) = self.current.as_ref().map(self.outputFor) {
-			let level = self.config.levels.get(&id).map_or(DEFAULT_LEVEL, String::as_str);
+			let level = self
+				.findDac(&id)
+				.and_then(|dac| dac.level.as_deref())
+				.unwrap_or(DEFAULT_LEVEL);
 			setLevel(&id, level);
 		}
 	}
@@ -268,6 +324,7 @@ impl<P: Fn(Update)> Worker<P> {
 				if card.is_some() {
 					self.useCard(card, self.playing.is_playing);
 				}
+				(self.publish)(Update::Switching(None));
 			}
 			Request::Rescan => self.startUpdate()?,
 			Request::TogglePlay | Request::Next | Request::Previous | Request::Quit => {}
@@ -296,7 +353,11 @@ impl<P: Fn(Update)> Worker<P> {
 	}
 
 	fn refresh(&mut self) -> Result<(), Error> {
-		let status = self.send(&["status"])?;
+		let mut status = self.send(&["status"])?;
+		if getField(&status, "error").is_some() && self.isDacGone() {
+			self.checkHardware();
+			status = self.send(&["status"])?;
+		}
 		if self.is_updating && getField(&status, "updating_db").is_none() {
 			self.is_updating = false;
 			let genres = self.loadGenres()?;
@@ -341,6 +402,12 @@ impl<P: Fn(Update)> Worker<P> {
 			self.resume_point = Some((file, elapsed));
 		}
 		Ok(())
+	}
+
+	fn isDacGone(&self) -> bool {
+		self.current
+			.as_ref()
+			.is_some_and(|current| !self.listNamedCards().contains(current))
 	}
 
 	fn updateNotice(&mut self, status: &Fields) {
@@ -539,7 +606,6 @@ mod tests {
 			rotation: 0,
 			data_dir: folder.clone(),
 			dacs: Vec::new(),
-			levels: Default::default(),
 			sources: Vec::new(),
 		};
 		let busy_port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -580,8 +646,11 @@ mod tests {
 		let config = Config {
 			rotation: 0,
 			data_dir: folder.join("data"),
-			dacs: vec!["Audio".into()],
-			levels: Default::default(),
+			dacs: vec![Dac {
+				id: "Audio".into(),
+				name: Some("Fosi".into()),
+				level: None,
+			}],
 			sources: vec![Source {
 				name: "USB".into(),
 				path: folder.join("usb"),

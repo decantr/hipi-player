@@ -110,6 +110,7 @@ fn showUpdate(app: &App, update: Update, cover: Option<cover::Pixels>) {
 				}
 			}))));
 		}
+		Update::Switching(id) => app.set_switching_to(id.unwrap_or_default().into()),
 		Update::Notice(notice) => app.set_notice(notice.into()),
 	}
 }

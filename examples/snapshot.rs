@@ -35,7 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	app.set_dacs(ModelRc::new(VecModel::from_iter([
 		DacItem {
 			id: "Audio".into(),
-			name: "SA9123 USB Audio".into(),
+			name: "Fosi".into(),
 			is_current: true,
 		},
 		DacItem {
@@ -59,7 +59,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let step = Cell::new(0);
 	let timer = slint::Timer::default();
 	let weak_app = app.as_weak();
-	timer.start(TimerMode::Repeated, Duration::from_millis(400), move || {
+	timer.start(TimerMode::Repeated, Duration::from_millis(900), move || {
 		let app = weak_app.unwrap();
 		let index = step.get();
 		if index > 0 {
@@ -75,7 +75,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 			.expect("the snapshot should be saved");
 		}
 		match PAGES.get(index) {
-			Some((page, _)) => app.set_page(*page),
+			Some((page, _)) => {
+				app.set_page(*page);
+				if *page == Page::Settings {
+					app.set_switching_to("PS100".into());
+				}
+			}
 			None => slint::quit_event_loop().expect("the event loop should stop"),
 		}
 		step.set(index + 1);

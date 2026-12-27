@@ -1,5 +1,4 @@
 use serde::Deserialize;
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -11,10 +10,16 @@ pub struct Config {
 	#[serde(default = "defaultDataDir")]
 	pub data_dir: PathBuf,
 	#[serde(default)]
-	pub dacs: Vec<String>,
-	#[serde(default)]
-	pub levels: BTreeMap<String, String>,
+	pub dacs: Vec<Dac>,
 	pub sources: Vec<Source>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Dac {
+	pub id: String,
+	pub name: Option<String>,
+	pub level: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -49,10 +54,11 @@ fn parseConfig(text: &str) -> Result<Config, String> {
 	if ![0, 90, 180, 270].contains(&config.rotation) {
 		return Err(format!("rotation must be 0, 90, 180 or 270, not {}", config.rotation));
 	}
-	for (id, level) in &config.levels {
-		if !isLevel(level) {
+	for dac in &config.dacs {
+		if let Some(level) = dac.level.as_ref().filter(|level| !isLevel(level)) {
 			return Err(format!(
-				"level for {id} must be like \"100%\" or \"0dB\", not \"{level}\""
+				"level for {} must be like \"100%\" or \"0dB\", not \"{level}\"",
+				dac.id
 			));
 		}
 	}
@@ -81,8 +87,9 @@ mod tests {
 	#[test]
 	fn readsExampleConfig() {
 		let config = parseConfig(include_str!("../config.example.toml")).unwrap();
-		assert_eq!(config.dacs, ["Audio", "PS100"]);
-		assert_eq!(config.levels["PS100"], "100%");
+		let ids: Vec<_> = config.dacs.iter().map(|dac| dac.id.as_str()).collect();
+		assert_eq!(ids, ["Audio", "PS100"]);
+		assert_eq!(config.dacs[1].level.as_deref(), Some("100%"));
 		assert_eq!(config.sources[0].path, Path::new("/mnt/music"));
 	}
 
@@ -94,7 +101,7 @@ mod tests {
 		assert!(parseConfig(&source("..")).is_err());
 		assert!(parseConfig(&(source("USB") + &source("USB"))).is_err());
 		for level in ["100", "%", "-3dB", "loud"] {
-			let text = format!("levels = {{ PS100 = \"{level}\" }}\n{}", source("USB"));
+			let text = format!("{}[[dacs]]\nid = \"PS100\"\nlevel = \"{level}\"\n", source("USB"));
 			assert!(parseConfig(&text).is_err(), "{level}");
 		}
 		assert!(parseConfig(&format!("typo = 1\n{}", source("USB"))).is_err());

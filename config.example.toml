@@ -2,11 +2,16 @@
 rotation = 0
 data_dir = "data"
 
-# First connected DAC wins, then any other USB DAC. Names are from /proc/asound/cards
-dacs = ["Audio", "PS100"]
+# In order of preference. Other USB DACs are used after these. IDs are from /proc/asound/cards
+# "level" is the volume of the DAC itself, 0dB if not set. The PS100 is silent at what it reports as 0 dB
+[[dacs]]
+id = "Audio"
+name = "Fosi"
 
-# Volume of the DAC itself. The default is 0dB. The PS100 is silent at what it reports as 0 dB
-levels = { PS100 = "100%" }
+[[dacs]]
+id = "PS100"
+name = "SMSL PS100"
+level = "100%"
 
 [[sources]]
 name = "USB"

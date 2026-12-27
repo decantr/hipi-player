@@ -21,6 +21,7 @@ component GenrePage {
 	in property <bool> is-playing;
 	in property <string> song-title;
 	in property <string> song-genre;
+	in property <bool> is-switching;
 	callback play-genre(GenreItem);
 	callback open-playing;
 	callback open-settings;
@@ -48,6 +49,7 @@ component GenrePage {
 				title: genre.title;
 				detail: genre.song-count;
 				is-active: root.has-song && genre.title == root.song-genre;
+				enabled: !root.is-switching;
 				clicked => { root.play-genre(genre); }
 			}
 		}
@@ -98,6 +100,7 @@ component PlayingPage {
 	in property <string> song-genre;
 	in property <int> elapsed;
 	in property <int> duration;
+	in property <bool> is-switching;
 	callback back;
 	callback toggle-play;
 	callback next;
@@ -200,17 +203,20 @@ component PlayingPage {
 
 					IconButton {
 						icon: @image-url("icons/previous.svg");
+						enabled: !root.is-switching;
 						clicked => { root.previous(); }
 					}
 
 					IconButton {
 						is-primary: true;
+						enabled: !root.is-switching;
 						icon: root.is-playing ? @image-url("icons/pause.svg") : @image-url("icons/play.svg");
 						clicked => { root.toggle-play(); }
 					}
 
 					IconButton {
 						icon: @image-url("icons/next.svg");
+						enabled: !root.is-switching;
 						clicked => { root.next(); }
 					}
 				}
@@ -221,6 +227,8 @@ component PlayingPage {
 
 component SettingsPage {
 	in property <[DacItem]> dacs;
+	in property <bool> is-switching;
+	in property <string> spinning-dac;
 	callback back;
 	callback pick-dac(string);
 	callback rescan;
@@ -253,8 +261,10 @@ component SettingsPage {
 
 				for dac in root.dacs: Tile {
 					title: dac.name;
-					detail: dac.is-current ? "In use" : "";
+					detail: dac.is-current && dac.id != root.spinning-dac ? "In use" : "";
 					is-active: dac.is-current;
+					is-busy: dac.id == root.spinning-dac;
+					enabled: !root.is-switching;
 					clicked => { root.pick-dac(dac.id); }
 				}
 
@@ -266,6 +276,7 @@ component SettingsPage {
 
 				Tile {
 					title: "Scan for new music";
+					enabled: !root.is-switching;
 					clicked => { root.rescan(); root.back(); }
 				}
 			}
@@ -277,6 +288,9 @@ export component App inherits Window {
 	in property <[GenreItem]> genres;
 	in property <[DacItem]> dacs;
 	in property <string> notice;
+	in-out property <string> switching-to;
+	property <string> slow-switch;
+	property <string> spinning-dac;
 	in property <bool> has-song;
 	in property <bool> is-playing;
 	in property <string> song-title;
@@ -293,6 +307,31 @@ export component App inherits Window {
 	callback previous;
 	callback pick-dac(string);
 	callback rescan;
+
+	// Most switches finish sooner, and dimming for them only makes the screen flicker
+	Timer {
+		interval: 400ms;
+		running: root.switching-to != "" && root.slow-switch == "";
+		triggered => { root.slow-switch = root.switching-to; }
+	}
+
+	Timer {
+		interval: 700ms;
+		running: root.spinning-dac != "";
+		triggered => {
+			if (root.switching-to == "") {
+				root.spinning-dac = "";
+			}
+		}
+	}
+
+	changed switching-to => {
+		if (root.switching-to == "") {
+			root.slow-switch = "";
+		} else {
+			root.spinning-dac = root.switching-to;
+		}
+	}
 
 	changed has-song => {
 		if (!root.has-song && root.page == Page.playing) {
@@ -332,6 +371,7 @@ export component App inherits Window {
 				is-playing: root.is-playing;
 				song-title: root.song-title;
 				song-genre: root.song-genre;
+				is-switching: root.slow-switch != "";
 				play-genre(genre) => { root.play-genre(genre); root.page = Page.playing; }
 				open-playing => { root.page = Page.playing; }
 				open-settings => { root.page = Page.settings; }
@@ -346,6 +386,7 @@ export component App inherits Window {
 				song-title: root.song-title;
 				song-artist: root.song-artist;
 				song-genre: root.song-genre;
+				is-switching: root.slow-switch != "";
 				elapsed: root.elapsed;
 				duration: root.duration;
 				back => { root.page = Page.genres; }
@@ -358,8 +399,14 @@ export component App inherits Window {
 				width: 100%;
 				height: 100%;
 				dacs: root.dacs;
+				is-switching: root.slow-switch != "";
+				spinning-dac: root.spinning-dac;
 				back => { root.page = Page.genres; }
-				pick-dac(id) => { root.pick-dac(id); }
+				pick-dac(id) => {
+					root.switching-to = id;
+					root.spinning-dac = id;
+					root.pick-dac(id);
+				}
 				rescan => { root.rescan(); }
 			}
 		}
