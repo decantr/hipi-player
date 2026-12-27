@@ -13,6 +13,11 @@ id = "PS100"
 name = "SMSL PS100"
 level = "100%"
 
+# Shows the Pi headphone socket in the list. It is only used when picked on the screen
+# [[dacs]]
+# id = "Headphones"
+# name = "Headphone socket"
+
 [[sources]]
 name = "USB"
 path = "/mnt/music"

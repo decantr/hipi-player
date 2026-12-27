@@ -239,6 +239,7 @@ impl<P: Fn(Update)> Worker<P> {
 
 	fn listNamedCards(&self) -> Vec<Card> {
 		let mut cards = listCards(&self.asound);
+		cards.retain(|card| card.is_usb || self.findDac(&card.id).is_some());
 		for card in &mut cards {
 			if let Some(name) = self.findDac(&card.id).and_then(|dac| dac.name.as_ref()) {
 				card.name = name.clone();

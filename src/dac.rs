@@ -27,11 +27,13 @@ pub fn listCards(asound: &Path) -> Vec<Card> {
 }
 
 pub fn chooseCard<'a>(cards: &'a [Card], picked: Option<&str>, preferred: &[String]) -> Option<&'a Card> {
-	picked
-		.into_iter()
-		.chain(preferred.iter().map(String::as_str))
-		.find_map(|id| cards.iter().find(|card| card.id == id))
-		.or_else(|| cards.iter().find(|card| card.is_usb))
+	// The headphone socket always looks connected, so only a person can choose it
+	let usb_cards = || cards.iter().filter(|card| card.is_usb);
+	cards
+		.iter()
+		.find(|card| Some(card.id.as_str()) == picked)
+		.or_else(|| preferred.iter().find_map(|id| usb_cards().find(|card| card.id == *id)))
+		.or_else(|| usb_cards().next())
 }
 
 // 0 dB, not 100%: some DACs report a range that goes above 0 dB and would add gain
@@ -113,7 +115,7 @@ mod tests {
 			card("PS100", true),
 			card("Audio", true),
 		];
-		let preferred = ["Audio".to_string(), "PS100".to_string()];
+		let preferred = ["Headphones", "Audio", "PS100"].map(str::to_string);
 		let chosen = |cards: &[Card], picked| chooseCard(cards, picked, &preferred).map(|card| card.id.clone());
 		assert_eq!(chosen(&cards, Some("PS100")).as_deref(), Some("PS100"));
 		assert_eq!(chosen(&cards, Some("Missing")).as_deref(), Some("Audio"));
