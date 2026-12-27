@@ -136,6 +136,7 @@ fn showUpdate(app: &App, update: Update, cover: Option<cover::Pixels>) {
 		Update::Notice(notice) => app.set_notice(notice.into()),
 		Update::Status(status) => {
 			app.set_clock(status.clock.into());
+			app.set_uptime(status.uptime.into());
 			app.set_dac_name(status.dac.into());
 			app.set_source_names(status.sources.into());
 			app.set_has_network(status.has_network);

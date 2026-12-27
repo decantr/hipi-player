@@ -23,6 +23,7 @@ component StatusText inherits Text {
 
 component StatusBar inherits Rectangle {
 	in property <string> clock;
+	in property <string> uptime;
 	in property <string> dac-name;
 	in property <string> source-names;
 	in property <bool> has-network;
@@ -37,6 +38,10 @@ component StatusBar inherits Rectangle {
 
 		StatusText {
 			text: root.clock;
+		}
+
+		StatusText {
+			text: root.uptime;
 			horizontal-stretch: 1;
 		}
 
@@ -361,6 +366,7 @@ export component App inherits Window {
 	in property <image> cover;
 	in property <bool> has-cover;
 	in property <string> clock;
+	in property <string> uptime;
 	in property <string> dac-name;
 	in property <string> source-names;
 	in property <bool> has-network;
@@ -464,6 +470,7 @@ export component App inherits Window {
 
 			if root.shows-status-bar && root.notice == "": StatusBar {
 				clock: root.clock;
+				uptime: root.uptime;
 				dac-name: root.dac-name;
 				source-names: root.source-names;
 				has-network: root.has-network;

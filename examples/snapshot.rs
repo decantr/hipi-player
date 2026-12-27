@@ -45,6 +45,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		},
 	])));
 	app.set_clock("17:05".into());
+	app.set_uptime("Up 3d 4h".into());
 	app.set_dac_name("Fosi".into());
 	app.set_source_names("USB".into());
 	app.set_has_network(true);

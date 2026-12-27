@@ -51,6 +51,7 @@ pub struct Playing {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Status {
 	pub clock: String,
+	pub uptime: String,
 	pub dac: String,
 	pub sources: String,
 	pub has_network: bool,
@@ -321,6 +322,7 @@ impl<P: Fn(Update)> Worker<P> {
 	fn publishStatus(&mut self) {
 		let status = Status {
 			clock: readClock(),
+			uptime: readUptime(),
 			dac: self.current.as_ref().map(|card| card.name.clone()).unwrap_or_default(),
 			sources: self.available.join(", "),
 			has_network: hasNetwork(),
@@ -487,6 +489,21 @@ fn readClock() -> String {
 	chrono::Local::now().format("%H:%M").to_string()
 }
 
+fn readUptime() -> String {
+	let text = fs::read_to_string("/proc/uptime").unwrap_or_default();
+	let seconds = text.split('.').next().and_then(|seconds| seconds.parse().ok());
+	seconds.map(formatUptime).unwrap_or_default()
+}
+
+fn formatUptime(seconds: u64) -> String {
+	let minutes = seconds / 60;
+	match (minutes / 1440, minutes / 60 % 24, minutes % 60) {
+		(0, 0, minutes) => format!("Up {minutes}m"),
+		(0, hours, minutes) => format!("Up {hours}h {minutes}m"),
+		(days, hours, _) => format!("Up {days}d {hours}h"),
+	}
+}
+
 fn hasNetwork() -> bool {
 	fs::read_to_string("/proc/net/route").map_or(true, |routes| hasDefaultRoute(&routes))
 }
@@ -593,6 +610,14 @@ mod tests {
 			.collect();
 		assert_eq!(titles, [("All Music", 6), ("Jazz", 1), ("rock", 2), ("Unsorted", 3)]);
 		assert!(readGenres(&Fields::new(), 0).is_empty());
+	}
+
+	#[test]
+	fn showsUptimeInShortForm() {
+		assert_eq!(formatUptime(59), "Up 0m");
+		assert_eq!(formatUptime(2 * 3600 + 5 * 60), "Up 2h 5m");
+		assert_eq!(formatUptime(86400), "Up 1d 0h");
+		assert_eq!(formatUptime(400 * 86400 + 3 * 3600), "Up 400d 3h");
 	}
 
 	#[test]
