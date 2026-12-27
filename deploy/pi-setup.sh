@@ -1,5 +1,5 @@
 #!/bin/sh
-# usage: sudo sh pi-setup.sh setup|teardown|status
+# usage: sudo sh pi-setup.sh setup|status
 
 _info() {
 	echo ":: $(date -u "+%F %T") : $1"
@@ -14,16 +14,8 @@ record() {
 	grep -qxF "$1" "$added_file" || echo "$1" >>"$added_file"
 }
 
-listAdded() {
-	sed -n "s/^$1 //p" "$added_file"
-}
-
 listPackages() {
 	dpkg-query -W -f '${db:Status-Abbrev} ${binary:Package}\n' | sed -n 's/^ii  *//p' | sort
-}
-
-runAsUser() {
-	runuser -u "$player_user" -- env "XDG_RUNTIME_DIR=/run/user/$(id -u "$player_user")" "$@"
 }
 
 addFile() {
@@ -41,6 +33,17 @@ maskMpd() {
 	systemctl --global mask mpd.service mpd.socket
 }
 
+addTailscaleSource() {
+	source_url=https://pkgs.tailscale.com/stable/debian/trixie
+	key="$state_dir/key"
+	list="$state_dir/list"
+	curl -fsS -o "$key" "$source_url.noarmor.gpg" || _error "could not download the Tailscale key"
+	curl -fsS -o "$list" "$source_url.tailscale-keyring.list" || _error "could not download the Tailscale source"
+	addFile /usr/share/keyrings/tailscale-archive-keyring.gpg <"$key"
+	addFile /etc/apt/sources.list.d/tailscale.list <"$list"
+	rm "$key" "$list"
+}
+
 installPackages() {
 	apt-get update || _error "could not update the package list"
 	listPackages >"$state_dir/before"
@@ -51,7 +54,7 @@ installPackages() {
 		record "package $name"
 	done
 	rm "$state_dir/before"
-	[ "$result" -eq 0 ] || _error "could not install the packages, run teardown to undo"
+	[ "$result" -eq 0 ] || _error "could not install the packages"
 }
 
 addMusicMount() {
@@ -83,6 +86,7 @@ setup() {
 	mkdir -p "$state_dir"
 	touch "$added_file"
 	maskMpd
+	addTailscaleSource
 	installPackages
 	addMusicMount
 	if [ ! -e "/var/lib/systemd/linger/$player_user" ]; then
@@ -90,30 +94,7 @@ setup() {
 		record "linger $player_user"
 		loginctl enable-linger "$player_user"
 	fi
-	_info "setup done, now run: make player-deploy"
-}
-
-teardown() {
-	[ -f "$added_file" ] || _error "nothing to undo, $added_file does not exist"
-	runAsUser systemctl --user disable --now hi-pi.service
-	rm -rf "$player_home/hi-pi" "$player_home/.config/systemd/user/hi-pi.service" "$player_home/.config/systemd/user/hi-pi.service.d"
-	systemctl stop 'hi-pi-music@*.service'
-	listAdded file | while read -r path; do rm -f "$path"; done
-	listAdded folder | while read -r path; do rmdir "$path"; done
-	systemctl daemon-reload
-	udevadm control --reload
-	names=$(listAdded package)
-	if [ -n "$names" ]; then
-		# shellcheck disable=SC2086
-		apt-get purge -y $names || _error "could not remove the packages, the undo log is kept"
-	fi
-	if grep -qxF "mask mpd" "$added_file"; then
-		systemctl unmask mpd.service mpd.socket
-		systemctl --global unmask mpd.service mpd.socket
-	fi
-	listAdded linger | while read -r name; do loginctl disable-linger "$name"; done
-	rm -r "$state_dir"
-	_info "teardown done"
+	_info "setup done, now run: make pi-tailscale, then make player-deploy"
 }
 
 status() {
@@ -122,17 +103,14 @@ status() {
 	cat "$added_file"
 }
 
-packages="mpd alsa-utils rsync libinput10 libxkbcommon0 libgbm1 libegl1 libgles2 libgl1-mesa-dri libfontconfig1 fonts-noto-core fonts-noto-cjk"
+packages="tailscale mpd alsa-utils rsync libinput10 libxkbcommon0 libgbm1 libegl1 libgles2 libgl1-mesa-dri libfontconfig1 fonts-noto-core fonts-noto-cjk"
 state_dir=/var/lib/hi-pi-setup
 added_file="$state_dir/added"
 player_user="${SUDO_USER:-}"
 [ "$(id -u)" -eq 0 ] && [ -n "$player_user" ] || _error "run this with sudo, from the account that runs the player"
-player_home=$(getent passwd "$player_user" | cut -d: -f6)
-[ -n "$player_home" ] || _error "no home folder for $player_user"
 
 case "$1" in
 	setup) setup ;;
-	teardown) teardown ;;
 	status) status ;;
-	*) _error "usage: sudo sh pi-setup.sh setup|teardown|status" ;;
+	*) _error "usage: sudo sh pi-setup.sh setup|status" ;;
 esac
