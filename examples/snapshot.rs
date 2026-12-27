@@ -15,7 +15,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let folder = std::env::args().nth(1).ok_or("usage: snapshot <folder> [cover]")?;
 	let app = App::new()?;
 	let names = [
-		"All music",
+		"All Music",
 		"Ambient",
 		"Drum & Bass",
 		"Electronic",

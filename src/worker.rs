@@ -24,7 +24,7 @@ pub enum Selection {
 impl Selection {
 	pub fn title(&self) -> &str {
 		match self {
-			Selection::All => "All music",
+			Selection::All => "All Music",
 			Selection::Unsorted => "Unsorted",
 			Selection::Genre(name) => name,
 		}
@@ -73,6 +73,7 @@ pub enum Update {
 	Cover(Vec<u8>),
 	Dacs { cards: Vec<Card>, current: Option<String> },
 	Switching(Option<String>),
+	Scanning(bool),
 	Notice(String),
 	Status(Status),
 }
@@ -198,6 +199,7 @@ impl<P: Fn(Update)> Worker<P> {
 
 	fn startUpdate(&mut self) -> Result<(), Error> {
 		self.is_updating = true;
+		(self.publish)(Update::Scanning(true));
 		self.send(&["update"]).map(|_| ())
 	}
 
@@ -391,6 +393,7 @@ impl<P: Fn(Update)> Worker<P> {
 			self.is_updating = false;
 			let genres = self.loadGenres()?;
 			(self.publish)(Update::Genres(genres));
+			(self.publish)(Update::Scanning(false));
 		}
 		let song = self.send(&["currentsong"])?;
 		let playing = readPlaying(&status, &song, self.selection.as_ref());
@@ -588,7 +591,7 @@ mod tests {
 			.iter()
 			.map(|genre| (genre.selection.title(), genre.song_count))
 			.collect();
-		assert_eq!(titles, [("All music", 6), ("Jazz", 1), ("rock", 2), ("Unsorted", 3)]);
+		assert_eq!(titles, [("All Music", 6), ("Jazz", 1), ("rock", 2), ("Unsorted", 3)]);
 		assert!(readGenres(&Fields::new(), 0).is_empty());
 	}
 
@@ -742,7 +745,7 @@ mod tests {
 		assert_eq!(
 			titles,
 			[
-				("All music", 6),
+				("All Music", 6),
 				("Drum & Bass", 1),
 				("Electronic", 1),
 				("Jazz", 2),

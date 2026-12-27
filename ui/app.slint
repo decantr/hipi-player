@@ -1,4 +1,4 @@
-import { Theme, IconButton, Tile, Header } from "theme.slint";
+import { Theme, IconButton, TextButton, Tile, Header } from "theme.slint";
 
 export enum GenreKind { all, tagged, unsorted }
 export enum Page { genres, playing, settings }
@@ -61,29 +61,47 @@ component GenrePage {
 	in property <string> song-title;
 	in property <string> song-genre;
 	in property <bool> is-switching;
+	in property <bool> is-scanning;
 	callback play-genre(GenreItem);
+	callback rescan;
 	callback open-playing;
 	callback open-settings;
 
 	property <length> gap: 10px;
 	property <int> columns: root.width > root.height ? 2 : 1;
+	// The first genre is All Music, and the scan button comes after it
+	property <int> scan-index: min(root.genres.length, 1);
 	property <length> tile-width: (root.width - 32px - root.gap * (root.columns - 1)) / root.columns;
 
 	VerticalLayout {
 		Header {
 			title: "Genres";
-			icon: @image-url("icons/menu.svg");
-			clicked => { root.open-settings(); }
+			has-settings: true;
+			open-settings => { root.open-settings(); }
 		}
 
 		Flickable {
 			vertical-stretch: 1;
 			content-width: self.width;
-			content-height: ceil(root.genres.length / root.columns) * (64px + root.gap) + root.gap;
+			content-height: ceil((root.genres.length + 1) / root.columns) * (64px + root.gap) + root.gap;
+
+			TextButton {
+				x: 16px + mod(root.scan-index, root.columns) * (root.tile-width + root.gap);
+				y: floor(root.scan-index / root.columns) * (64px + root.gap);
+				width: root.tile-width;
+				height: 64px;
+				text: root.is-scanning ? "Scanning" : "Scan for changes";
+				icon: @image-url("icons/scan.svg");
+				is-busy: root.is-scanning;
+				enabled: !root.is-switching;
+				clicked => { root.rescan(); }
+			}
 
 			for genre[index] in root.genres: Tile {
-				x: 16px + mod(index, root.columns) * (root.tile-width + root.gap);
-				y: floor(index / root.columns) * (64px + root.gap);
+				property <int> cell: index == 0 ? 0 : index + 1;
+
+				x: 16px + mod(self.cell, root.columns) * (root.tile-width + root.gap);
+				y: floor(self.cell / root.columns) * (64px + root.gap);
 				width: root.tile-width;
 				title: genre.title;
 				detail: genre.song-count;
@@ -152,8 +170,8 @@ component PlayingPage {
 	VerticalLayout {
 		Header {
 			title: root.song-genre;
-			icon: @image-url("icons/back.svg");
-			clicked => { root.back(); }
+			has-back: true;
+			back => { root.back(); }
 		}
 
 		HorizontalLayout {
@@ -271,14 +289,13 @@ component SettingsPage {
 	in property <bool> shows-status-bar;
 	callback back;
 	callback pick-dac(string);
-	callback rescan;
 	callback toggle-status-bar;
 
 	VerticalLayout {
 		Header {
 			title: "Settings";
-			icon: @image-url("icons/back.svg");
-			clicked => { root.back(); }
+			has-back: true;
+			back => { root.back(); }
 		}
 
 		Flickable {
@@ -310,18 +327,6 @@ component SettingsPage {
 				}
 
 				Text {
-					text: "Library";
-					color: Theme.muted;
-					font-size: 15px;
-				}
-
-				Tile {
-					title: "Scan for new music";
-					enabled: !root.is-switching;
-					clicked => { root.rescan(); root.back(); }
-				}
-
-				Text {
 					text: "Screen";
 					color: Theme.muted;
 					font-size: 15px;
@@ -342,6 +347,8 @@ export component App inherits Window {
 	in property <[DacItem]> dacs;
 	in property <string> notice;
 	in-out property <string> switching-to;
+	in property <bool> is-scanning;
+	property <bool> is-scan-new;
 	property <string> slow-switch;
 	property <string> spinning-dac;
 	in property <bool> has-song;
@@ -407,6 +414,13 @@ export component App inherits Window {
 		}
 	}
 
+	// A small library scans so fast that the spinner would only flash
+	Timer {
+		interval: 700ms;
+		running: root.is-scan-new;
+		triggered => { root.is-scan-new = false; }
+	}
+
 	changed switching-to => {
 		if (root.switching-to == "") {
 			root.slow-switch = "";
@@ -468,6 +482,8 @@ export component App inherits Window {
 					song-genre: root.song-genre;
 					is-switching: root.slow-switch != "";
 					play-genre(genre) => { root.play-genre(genre); root.page = Page.playing; }
+					is-scanning: root.is-scanning || root.is-scan-new;
+					rescan => { root.is-scan-new = true; root.rescan(); }
 					open-playing => { root.page = Page.playing; }
 					open-settings => { root.page = Page.settings; }
 				}
@@ -502,7 +518,6 @@ export component App inherits Window {
 						root.spinning-dac = id;
 						root.pick-dac(id);
 					}
-					rescan => { root.rescan(); }
 					shows-status-bar: root.shows-status-bar;
 					toggle-status-bar => {
 						root.shows-status-bar = !root.shows-status-bar;

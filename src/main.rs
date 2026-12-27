@@ -132,6 +132,7 @@ fn showUpdate(app: &App, update: Update, cover: Option<cover::Pixels>) {
 			}))));
 		}
 		Update::Switching(id) => app.set_switching_to(id.unwrap_or_default().into()),
+		Update::Scanning(is_scanning) => app.set_is_scanning(is_scanning),
 		Update::Notice(notice) => app.set_notice(notice.into()),
 		Update::Status(status) => {
 			app.set_clock(status.clock.into());
@@ -213,13 +214,13 @@ mod tests {
 		wait(2);
 		assert!(app.get_is_asleep());
 
-		tap(36.0, 28.0);
+		tap(570.0, 56.0);
 		assert!(!app.get_is_asleep());
 		assert!(
 			app.get_page() == Page::Genres,
 			"the first touch should only wake the screen"
 		);
-		tap(36.0, 28.0);
+		tap(570.0, 56.0);
 		assert!(app.get_page() == Page::Settings);
 
 		app.set_is_playing(true);
@@ -231,7 +232,7 @@ mod tests {
 		wait(2);
 		assert!(app.get_is_asleep());
 
-		tap(36.0, 28.0);
+		tap(570.0, 56.0);
 		app.set_sleep_after(0);
 		wait(60);
 		assert!(!app.get_is_asleep(), "0 should turn sleep off");

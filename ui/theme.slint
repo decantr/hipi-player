@@ -1,6 +1,7 @@
 export global Theme {
 	out property <color> background: #121216;
 	out property <color> surface: #222229;
+	out property <color> button: #2e2e38;
 	out property <color> pressed: #3a3a46;
 	out property <color> accent: #f0a640;
 	out property <color> text: #f5f5f5;
@@ -8,8 +9,8 @@ export global Theme {
 }
 
 export component Spinner {
-	width: 22px;
-	height: 22px;
+	preferred-width: 22px;
+	preferred-height: 22px;
 
 	Image {
 		width: 100%;
@@ -106,30 +107,105 @@ export component Tile {
 	}
 }
 
+export component TextButton {
+	in property <string> text;
+	in property <image> icon;
+	in property <bool> is-busy;
+	in property <bool> enabled: true;
+	callback clicked;
+
+	opacity: root.enabled ? 1 : 0.35;
+	animate opacity { duration: 200ms; }
+
+	height: 46px;
+
+	Rectangle {
+		border-radius: 10px;
+		background: touch.pressed ? Theme.pressed : Theme.button;
+		border-width: 1px;
+		border-color: Theme.pressed;
+	}
+
+	HorizontalLayout {
+		padding-left: 14px;
+		padding-right: 16px;
+		spacing: 8px;
+		alignment: center;
+
+		VerticalLayout {
+			alignment: center;
+
+			if !root.is-busy: Image {
+				width: 20px;
+				height: 20px;
+				source: root.icon;
+				colorize: Theme.text;
+			}
+
+			if root.is-busy: Spinner {
+				width: 20px;
+				height: 20px;
+			}
+		}
+
+		Text {
+			text: root.text;
+			color: Theme.text;
+			font-size: 17px;
+			font-weight: 600;
+			vertical-alignment: center;
+		}
+	}
+
+	touch := TouchArea {
+		enabled: root.enabled && !root.is-busy;
+		clicked => { root.clicked(); }
+	}
+}
+
 export component Header {
 	in property <string> title;
-	in property <image> icon;
-	callback clicked;
+	in property <bool> has-back;
+	in property <bool> has-settings;
+	callback back;
+	callback open-settings;
 
 	height: 64px;
 
-	IconButton {
-		x: 0;
-		y: -4px;
-		icon-size: 24px;
-		icon: root.icon;
-		clicked => { root.clicked(); }
-	}
+	HorizontalLayout {
+		padding-left: 16px;
+		padding-right: 16px;
+		spacing: 16px;
 
-	Text {
-		x: 72px;
-		width: root.width - 88px;
-		height: 100%;
-		text: root.title;
-		color: Theme.text;
-		font-size: 22px;
-		font-weight: 700;
-		vertical-alignment: center;
-		overflow: elide;
+		if root.has-back: VerticalLayout {
+			alignment: center;
+
+			TextButton {
+				text: "Back to All Music";
+				icon: @image-url("icons/back.svg");
+				clicked => { root.back(); }
+			}
+		}
+
+		Text {
+			text: root.title;
+			color: Theme.text;
+			font-size: 22px;
+			font-weight: 700;
+			horizontal-alignment: root.has-back ? right : left;
+			vertical-alignment: center;
+			overflow: elide;
+			horizontal-stretch: 1;
+		}
+
+		if root.has-settings: VerticalLayout {
+			alignment: center;
+
+			TextButton {
+				text: "Settings";
+				icon: @image-url("icons/settings.svg");
+				clicked => { root.open-settings(); }
+			}
+		}
 	}
 }
