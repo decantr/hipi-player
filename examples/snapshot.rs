@@ -5,11 +5,13 @@ use std::time::Duration;
 
 slint::include_modules!();
 
-const PAGES: [(Page, &str); 4] = [
-	(Page::Genres, "genres"),
-	(Page::Playing, "playing"),
-	(Page::Upcoming, "upcoming"),
-	(Page::Settings, "settings"),
+const PAGES: [(Page, MusicTab, &str); 6] = [
+	(Page::Music, MusicTab::Genres, "genres"),
+	(Page::Music, MusicTab::Artists, "artists"),
+	(Page::Music, MusicTab::Albums, "albums"),
+	(Page::Playing, MusicTab::Genres, "playing"),
+	(Page::Upcoming, MusicTab::Genres, "upcoming"),
+	(Page::Settings, MusicTab::Genres, "settings"),
 ];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -26,13 +28,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		"Soul",
 		"Unsorted",
 	];
-	app.set_genres(ModelRc::new(VecModel::from_iter(names.iter().enumerate().map(
-		|(index, name)| GenreItem {
-			title: (*name).into(),
-			song_count: 12 * (index as i32 + 1),
-			kind: GenreKind::Tagged,
-		},
-	))));
+	let build = |kind, (title, artist): (&str, &str), song_count| MusicItem {
+		kind,
+		name: title.into(),
+		artist: artist.into(),
+		title: title.into(),
+		song_count,
+	};
+	app.set_genres(ModelRc::new(VecModel::from_iter(
+		names
+			.iter()
+			.zip(1..)
+			.map(|(name, index)| build(MusicKind::Genre, (name, ""), 12 * index)),
+	)));
+	let artists = [
+		"AC/DC",
+		"Boston",
+		"Eddie Money",
+		"Led Zeppelin",
+		"Low Pass Filter",
+		"Unknown Artist",
+	];
+	app.set_artists(ModelRc::new(VecModel::from_iter(
+		artists
+			.iter()
+			.zip(1..)
+			.map(|(name, index)| build(MusicKind::Artist, (name, ""), 3 * index)),
+	)));
+	let albums = [
+		("A Very Long Album Name That Does Not Fit", "Low Pass Filter"),
+		("Back in Black", "AC/DC"),
+		("Led Zeppelin II", "Led Zeppelin"),
+		("Third Stage", "Boston"),
+	];
+	app.set_albums(ModelRc::new(VecModel::from_iter(
+		albums.map(|album| build(MusicKind::Album, album, 0)),
+	)));
+	app.set_current_music(build(MusicKind::Genre, ("Jazz", ""), 0));
 	app.set_dacs(ModelRc::new(VecModel::from_iter([
 		DacItem {
 			id: "Audio".into(),
@@ -70,7 +102,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	app.set_is_playing(true);
 	app.set_song_title("A Much Longer Title That Needs More Than One Line".into());
 	app.set_song_artist("Low Pass Filter".into());
-	app.set_song_genre("Jazz".into());
 	app.set_elapsed(83);
 	app.set_duration(245);
 	if let Some(cover) = std::env::args().nth(2) {
@@ -86,7 +117,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		let index = step.get();
 		if index > 0 {
 			let pixels = app.window().take_snapshot().expect("the window should render");
-			let path = Path::new(&folder).join(format!("{}.png", PAGES[index - 1].1));
+			let path = Path::new(&folder).join(format!("{}.png", PAGES[index - 1].2));
 			image::save_buffer(
 				path,
 				pixels.as_bytes(),
@@ -97,8 +128,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 			.expect("the snapshot should be saved");
 		}
 		match PAGES.get(index) {
-			Some((page, _)) => {
+			Some((page, tab, _)) => {
 				app.set_page(*page);
+				app.set_tab(*tab);
 				if *page == Page::Settings {
 					app.set_switching_to("PS100".into());
 				}

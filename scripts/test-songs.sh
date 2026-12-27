@@ -17,6 +17,7 @@ makeSong() {
 		-f lavfi -i "sine=frequency=$4:duration=20" -i "$cover" \
 		-map 0:a -map 1:v -c:v copy -disposition:v attached_pic \
 		-af volume=-20dB -metadata "title=$2" -metadata "artist=$3" -metadata "genre=$6" \
+		-metadata "album=$7" -metadata "track=$8" \
 		"$folder/$1" || _error "could not make $1"
 }
 
@@ -27,8 +28,8 @@ mkdir -p "$folder"
 cover="$(mktemp -d)/cover.jpg"
 trap 'rm -rf "$(dirname "$cover")"' EXIT
 
-makeSong one.mp3 "Blue Tone" "The Sines" 220 steelblue "Jazz"
-makeSong two.mp3 "Green Tone" "The Sines" 262 seagreen "Jazz"
+makeSong one.mp3 "Blue Tone" "The Sines" 220 steelblue "Jazz" "Tones" 2/2
+makeSong two.mp3 "Green Tone" "The Sines" 262 seagreen "Jazz" "Tones" 1/2
 makeSong three.m4a "A Much Longer Title That Needs More Than One Line" "Low Pass Filter" 294 indianred "Drum & Bass"
 makeSong four.mp3 "Quoted" "Someone" 330 goldenrod "Rock \"n\" Roll"
 makeSong five.mp3 "No Genre Here" "Unknown" 349 slategray ""

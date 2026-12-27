@@ -17,7 +17,7 @@ use slint::{ComponentHandle, Image, ModelRc, VecModel};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
 use std::thread;
-use worker::{Genre, Request, Selection, Update, Worker};
+use worker::{Group, Request, Selection, Update, Worker};
 
 slint::include_modules!();
 
@@ -78,11 +78,16 @@ fn connectCallbacks(app: &App, requests: std::sync::mpsc::Sender<Request>) {
 	app.on_previous(sender(|| Request::Previous));
 	app.on_rescan(sender(|| Request::Rescan));
 	let play_requests = requests.clone();
-	app.on_play_genre(move |genre| {
-		let selection = match genre.kind {
-			GenreKind::All => Selection::All,
-			GenreKind::Unsorted => Selection::Unsorted,
-			GenreKind::Tagged => Selection::Genre(genre.title.into()),
+	app.on_play_music(move |item| {
+		let selection = match item.kind {
+			MusicKind::All => Selection::All,
+			MusicKind::Unsorted => Selection::Unsorted,
+			MusicKind::Genre => Selection::Genre(item.name.into()),
+			MusicKind::Artist => Selection::Artist(item.name.into()),
+			MusicKind::Album => Selection::Album {
+				title: item.name.into(),
+				artist: item.artist.into(),
+			},
 		};
 		let _ = play_requests.send(Request::Play(selection));
 	});
@@ -116,14 +121,16 @@ fn connectScreen(app: &App, config: &config::Config) {
 
 fn showUpdate(app: &App, update: Update, cover: Option<cover::Pixels>) {
 	match update {
-		Update::Genres(genres) => {
-			app.set_genres(ModelRc::new(VecModel::from_iter(genres.iter().map(buildGenreItem))));
+		Update::Genres(genres) => app.set_genres(buildGroups(&genres)),
+		Update::Artists(artists) => app.set_artists(buildGroups(&artists)),
+		Update::Albums(albums) => {
+			app.set_albums(ModelRc::new(VecModel::from_iter(albums.iter().map(buildMusicItem))));
 		}
 		Update::Playing(playing) => {
 			app.set_has_song(!playing.file.is_empty());
 			app.set_song_title(playing.title.into());
 			app.set_song_artist(playing.artist.into());
-			app.set_song_genre(playing.genre.into());
+			app.set_current_music(playing.selection.as_ref().map(buildMusicItem).unwrap_or_default());
 			app.set_is_playing(playing.is_playing);
 			app.set_elapsed(playing.elapsed as i32);
 			app.set_duration(playing.duration as i32);
@@ -163,15 +170,27 @@ fn showUpdate(app: &App, update: Update, cover: Option<cover::Pixels>) {
 	}
 }
 
-fn buildGenreItem(genre: &Genre) -> GenreItem {
-	GenreItem {
-		title: genre.selection.title().into(),
-		song_count: genre.song_count as i32,
-		kind: match genre.selection {
-			Selection::All => GenreKind::All,
-			Selection::Unsorted => GenreKind::Unsorted,
-			Selection::Genre(_) => GenreKind::Tagged,
-		},
+fn buildGroups(groups: &[Group]) -> ModelRc<MusicItem> {
+	ModelRc::new(VecModel::from_iter(groups.iter().map(|group| MusicItem {
+		song_count: group.song_count as i32,
+		..buildMusicItem(&group.selection)
+	})))
+}
+
+fn buildMusicItem(selection: &Selection) -> MusicItem {
+	let (kind, name, artist) = match selection {
+		Selection::All => (MusicKind::All, "", ""),
+		Selection::Unsorted => (MusicKind::Unsorted, "", ""),
+		Selection::Genre(name) => (MusicKind::Genre, name.as_str(), ""),
+		Selection::Artist(name) => (MusicKind::Artist, name.as_str(), ""),
+		Selection::Album { title, artist } => (MusicKind::Album, title.as_str(), artist.as_str()),
+	};
+	MusicItem {
+		kind,
+		name: name.into(),
+		artist: artist.into(),
+		title: selection.title().into(),
+		song_count: 0,
 	}
 }
 
@@ -279,6 +298,45 @@ mod tests {
 	}
 
 	#[test]
+	fn picksFromLongListsInEachTab() {
+		let screen = Screen::new();
+		let app = &screen.app;
+		let build = |kind| {
+			let items = (0..2000).map(move |index| MusicItem {
+				kind,
+				name: index.to_string().into(),
+				title: index.to_string().into(),
+				..Default::default()
+			});
+			ModelRc::new(VecModel::from_iter(items))
+		};
+		app.set_genres(build(MusicKind::Genre));
+		app.set_artists(build(MusicKind::Artist));
+		app.set_albums(build(MusicKind::Album));
+		let picked = Rc::new(std::cell::RefCell::new(None));
+		let seen = picked.clone();
+		app.on_play_music(move |item| *seen.borrow_mut() = Some((item.kind, item.name.parse::<u32>().unwrap())));
+
+		for (x, kind) in [
+			(64.0, MusicKind::Genre),
+			(160.0, MusicKind::Artist),
+			(256.0, MusicKind::Album),
+		] {
+			screen.tap(x, 56.0);
+			for _ in 0..5 {
+				screen.drag(200.0, 320.0, 120.0);
+			}
+			assert!(picked.borrow().is_none(), "scrolling should not pick anything");
+			screen.tap(200.0, 200.0);
+			let (picked_kind, index) = picked.take().expect("the tap should pick the row under it");
+			assert!(picked_kind == kind);
+			assert!((20..200).contains(&index), "picked {index}");
+			assert!(app.get_page() == Page::Playing);
+			app.set_page(Page::Music);
+		}
+	}
+
+	#[test]
 	fn sleepsOnlyWhenIdleAndSilent() {
 		let screen = Screen::new();
 		let app = &screen.app;
@@ -303,7 +361,7 @@ mod tests {
 		assert!(!app.get_is_asleep());
 		assert_eq!(*powers.borrow(), [false, true]);
 		assert!(
-			app.get_page() == Page::Genres,
+			app.get_page() == Page::Music,
 			"the first touch should only wake the screen"
 		);
 		tap(570.0, 56.0);

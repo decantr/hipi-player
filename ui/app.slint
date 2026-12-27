@@ -1,12 +1,15 @@
-import { Theme, IconButton, TextButton, Tile, Header } from "theme.slint";
+import { Theme, IconButton, TextButton, TabButton, Tile, Header } from "theme.slint";
 
-export enum GenreKind { all, tagged, unsorted }
-export enum Page { genres, playing, upcoming, settings }
+export enum MusicKind { all, unsorted, genre, artist, album }
+export enum MusicTab { genres, artists, albums }
+export enum Page { music, playing, upcoming, settings }
 
-export struct GenreItem {
+export struct MusicItem {
+	kind: MusicKind,
+	name: string,
+	artist: string,
 	title: string,
 	song-count: int,
-	kind: GenreKind,
 }
 
 export struct UpcomingItem {
@@ -65,61 +68,155 @@ component StatusBar inherits Rectangle {
 	}
 }
 
-component GenrePage {
-	in property <[GenreItem]> genres;
+component MusicList {
+	in property <[MusicItem]> items;
+	in property <MusicItem> current;
+	in property <bool> has-scan-button;
+	in property <bool> is-scanning;
+	in property <bool> is-switching;
+	callback play(MusicItem);
+	callback rescan;
+
+	property <length> gap: 10px;
+	property <length> row-height: 64px + root.gap;
+	property <int> columns: root.width > root.height ? 2 : 1;
+	property <length> tile-width: (root.width - 32px - root.gap * (root.columns - 1)) / root.columns;
+	// The scan button comes after the first item, which is All Music
+	property <int> scan-cell: min(root.items.length, 1);
+	property <int> cell-count: root.items.length + (root.has-scan-button ? 1 : 0);
+	// Only the rows on the screen get a tile, because the Pi is too slow for thousands of them
+	property <int> first-row: max(0, floor(-list.content-y / root.row-height));
+	property <int> first-item: max(0, root.first-row * root.columns - 1);
+	property <int> tile-count: (ceil(root.height / root.row-height) + 1) * root.columns + 1;
+
+	list := Flickable {
+		content-width: self.width;
+		content-height: ceil(root.cell-count / root.columns) * root.row-height + root.gap;
+
+		if root.has-scan-button: TextButton {
+			x: 16px + mod(root.scan-cell, root.columns) * (root.tile-width + root.gap);
+			y: floor(root.scan-cell / root.columns) * root.row-height;
+			width: root.tile-width;
+			height: 64px;
+			text: root.is-scanning ? "Scanning" : "Scan for changes";
+			icon: @image-url("icons/scan.svg");
+			is-busy: root.is-scanning;
+			enabled: !root.is-switching;
+			clicked => { root.rescan(); }
+		}
+
+		for slot in root.tile-count: Tile {
+			property <int> index: root.first-item + slot;
+			property <int> cell: root.has-scan-button && self.index >= root.scan-cell ? self.index + 1 : self.index;
+			property <MusicItem> item: root.items[self.index];
+
+			visible: self.index < root.items.length;
+			x: 16px + mod(self.cell, root.columns) * (root.tile-width + root.gap);
+			y: floor(self.cell / root.columns) * root.row-height;
+			width: root.tile-width;
+			title: self.item.title;
+			subtitle: self.item.artist;
+			detail: self.item.song-count > 0 ? self.item.song-count : "";
+			is-active: self.item.title != "" && self.item.kind == root.current.kind && self.item.name == root.current.name && self.item.artist == root.current.artist;
+			enabled: !root.is-switching;
+			clicked => { root.play(self.item); }
+		}
+	}
+}
+
+component MusicPage {
+	in property <[MusicItem]> genres;
+	in property <[MusicItem]> artists;
+	in property <[MusicItem]> albums;
+	in property <MusicItem> current;
 	in property <bool> has-song;
 	in property <bool> is-playing;
 	in property <string> song-title;
-	in property <string> song-genre;
 	in property <bool> is-switching;
 	in property <bool> is-scanning;
-	callback play-genre(GenreItem);
+	in-out property <MusicTab> tab;
+	callback play-music(MusicItem);
 	callback rescan;
 	callback open-playing;
 	callback open-settings;
 
-	property <length> gap: 10px;
-	property <int> columns: root.width > root.height ? 2 : 1;
-	// The first genre is All Music, and the scan button comes after it
-	property <int> scan-index: min(root.genres.length, 1);
-	property <length> tile-width: (root.width - 32px - root.gap * (root.columns - 1)) / root.columns;
-
 	VerticalLayout {
-		Header {
-			title: "Genres";
-			action-text: "Settings";
-			action-icon: @image-url("icons/settings.svg");
-			action => { root.open-settings(); }
-		}
+		HorizontalLayout {
+			height: 64px;
+			padding: 9px;
+			padding-left: 16px;
+			padding-right: 16px;
+			alignment: space-between;
 
-		Flickable {
-			vertical-stretch: 1;
-			content-width: self.width;
-			content-height: ceil((root.genres.length + 1) / root.columns) * (64px + root.gap) + root.gap;
+			Rectangle {
+				border-radius: 10px;
+				background: Theme.surface;
 
-			TextButton {
-				x: 16px + mod(root.scan-index, root.columns) * (root.tile-width + root.gap);
-				y: floor(root.scan-index / root.columns) * (64px + root.gap);
-				width: root.tile-width;
-				height: 64px;
-				text: root.is-scanning ? "Scanning" : "Scan for changes";
-				icon: @image-url("icons/scan.svg");
-				is-busy: root.is-scanning;
-				enabled: !root.is-switching;
-				clicked => { root.rescan(); }
+				HorizontalLayout {
+					TabButton {
+						text: "Genres";
+						is-active: root.tab == MusicTab.genres;
+						clicked => { root.tab = MusicTab.genres; }
+					}
+
+					TabButton {
+						text: "Artists";
+						is-active: root.tab == MusicTab.artists;
+						clicked => { root.tab = MusicTab.artists; }
+					}
+
+					TabButton {
+						text: "Albums";
+						is-active: root.tab == MusicTab.albums;
+						clicked => { root.tab = MusicTab.albums; }
+					}
+				}
 			}
 
-			for genre[index] in root.genres: Tile {
-				property <int> cell: index == 0 ? 0 : index + 1;
+			TextButton {
+				text: "Settings";
+				icon: @image-url("icons/settings.svg");
+				clicked => { root.open-settings(); }
+			}
+		}
 
-				x: 16px + mod(self.cell, root.columns) * (root.tile-width + root.gap);
-				y: floor(self.cell / root.columns) * (64px + root.gap);
-				width: root.tile-width;
-				title: genre.title;
-				detail: genre.song-count;
-				is-active: root.has-song && genre.title == root.song-genre;
-				enabled: !root.is-switching;
-				clicked => { root.play-genre(genre); }
+		Rectangle {
+			vertical-stretch: 1;
+
+			if root.tab == MusicTab.genres: MusicList {
+				width: 100%;
+				height: 100%;
+				items: root.genres;
+				current: root.current;
+				has-scan-button: true;
+				is-scanning: root.is-scanning;
+				is-switching: root.is-switching;
+				play(item) => { root.play-music(item); }
+				rescan => { root.rescan(); }
+			}
+
+			if root.tab == MusicTab.artists: MusicList {
+				width: 100%;
+				height: 100%;
+				items: root.artists;
+				current: root.current;
+				is-switching: root.is-switching;
+				play(item) => { root.play-music(item); }
+			}
+
+			if root.tab == MusicTab.albums: MusicList {
+				width: 100%;
+				height: 100%;
+				items: root.albums;
+				current: root.current;
+				is-switching: root.is-switching;
+				play(item) => { root.play-music(item); }
+			}
+
+			if (root.tab == MusicTab.artists && root.artists.length == 0) || (root.tab == MusicTab.albums && root.albums.length == 0): Text {
+				text: root.tab == MusicTab.albums ? "No songs have an album tag" : "No artists found";
+				color: Theme.muted;
+				font-size: 17px;
 			}
 		}
 
@@ -166,7 +263,7 @@ component PlayingPage {
 	in property <bool> is-playing;
 	in property <string> song-title;
 	in property <string> song-artist;
-	in property <string> song-genre;
+	in property <string> collection;
 	in property <int> elapsed;
 	in property <int> duration;
 	in property <bool> is-switching;
@@ -182,7 +279,7 @@ component PlayingPage {
 
 	VerticalLayout {
 		Header {
-			title: root.song-genre;
+			title: root.collection;
 			back-text: "Back to All Music";
 			action-text: "Upcoming";
 			action-icon: @image-url("icons/list.svg");
@@ -312,7 +409,7 @@ component UpcomingPage {
 		}
 
 		if root.songs.length == 0: Text {
-			text: "There are no other songs in this genre";
+			text: "There are no other songs to play";
 			color: Theme.muted;
 			font-size: 17px;
 			horizontal-alignment: center;
@@ -435,7 +532,11 @@ component SettingsPage {
 }
 
 export component App inherits Window {
-	in property <[GenreItem]> genres;
+	in property <[MusicItem]> genres;
+	in property <[MusicItem]> artists;
+	in property <[MusicItem]> albums;
+	in property <MusicItem> current-music;
+	in-out property <MusicTab> tab: MusicTab.genres;
 	in property <[DacItem]> dacs;
 	in property <[UpcomingItem]> upcoming;
 	in property <string> notice;
@@ -448,7 +549,6 @@ export component App inherits Window {
 	in property <bool> is-playing;
 	in property <string> song-title;
 	in property <string> song-artist;
-	in property <string> song-genre;
 	in property <int> elapsed;
 	in property <int> duration;
 	in property <image> cover;
@@ -462,8 +562,8 @@ export component App inherits Window {
 	in property <duration> sleep-after;
 	out property <bool> is-asleep;
 	property <bool> is-screen-off;
-	in-out property <Page> page: Page.genres;
-	callback play-genre(GenreItem);
+	in-out property <Page> page: Page.music;
+	callback play-music(MusicItem);
 	callback play-song(string);
 	callback toggle-play;
 	callback next;
@@ -543,7 +643,7 @@ export component App inherits Window {
 
 	changed has-song => {
 		if (!root.has-song && (root.page == Page.playing || root.page == Page.upcoming)) {
-			root.page = Page.genres;
+			root.page = Page.music;
 		}
 	}
 
@@ -587,16 +687,19 @@ export component App inherits Window {
 			Rectangle {
 				vertical-stretch: 1;
 
-				if root.page == Page.genres: GenrePage {
+				if root.page == Page.music: MusicPage {
 					width: 100%;
 					height: 100%;
 					genres: root.genres;
+					artists: root.artists;
+					albums: root.albums;
+					current: root.current-music;
+					tab <=> root.tab;
 					has-song: root.has-song;
 					is-playing: root.is-playing;
 					song-title: root.song-title;
-					song-genre: root.song-genre;
 					is-switching: root.slow-switch != "";
-					play-genre(genre) => { root.play-genre(genre); root.page = Page.playing; }
+					play-music(item) => { root.play-music(item); root.page = Page.playing; }
 					is-scanning: root.is-scanning || root.is-scan-new;
 					rescan => { root.is-scan-new = true; root.rescan(); }
 					open-playing => { root.page = Page.playing; }
@@ -611,11 +714,11 @@ export component App inherits Window {
 					is-playing: root.is-playing;
 					song-title: root.song-title;
 					song-artist: root.song-artist;
-					song-genre: root.song-genre;
+					collection: root.current-music.title;
 					is-switching: root.slow-switch != "";
 					elapsed: root.elapsed;
 					duration: root.duration;
-					back => { root.page = Page.genres; }
+					back => { root.page = Page.music; }
 					open-upcoming => { root.page = Page.upcoming; }
 					toggle-play => { root.toggle-play(); }
 					next => { root.next(); }
@@ -637,7 +740,7 @@ export component App inherits Window {
 					dacs: root.dacs;
 					is-switching: root.slow-switch != "";
 					spinning-dac: root.spinning-dac;
-					back => { root.page = Page.genres; }
+					back => { root.page = Page.music; }
 					pick-dac(id) => {
 						root.switching-to = id;
 						root.spinning-dac = id;

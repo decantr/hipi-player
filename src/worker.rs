@@ -20,6 +20,8 @@ pub enum Selection {
 	All,
 	Unsorted,
 	Genre(String),
+	Artist(String),
+	Album { title: String, artist: String },
 }
 
 impl Selection {
@@ -27,13 +29,15 @@ impl Selection {
 		match self {
 			Selection::All => "All Music",
 			Selection::Unsorted => "Unsorted",
-			Selection::Genre(name) => name,
+			Selection::Artist(name) if name.is_empty() => "Unknown Artist",
+			Selection::Genre(name) | Selection::Artist(name) => name,
+			Selection::Album { title, .. } => title,
 		}
 	}
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct Genre {
+pub struct Group {
 	pub selection: Selection,
 	pub song_count: u32,
 }
@@ -50,7 +54,7 @@ pub struct Playing {
 	pub file: String,
 	pub title: String,
 	pub artist: String,
-	pub genre: String,
+	pub selection: Option<Selection>,
 	pub is_playing: bool,
 	pub elapsed: u32,
 	pub duration: u32,
@@ -78,7 +82,9 @@ pub enum Request {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Update {
-	Genres(Vec<Genre>),
+	Genres(Vec<Group>),
+	Artists(Vec<Group>),
+	Albums(Vec<Selection>),
 	Playing(Playing),
 	Upcoming(Vec<UpcomingSong>),
 	Cover(Vec<u8>),
@@ -388,15 +394,36 @@ impl<P: Fn(Update)> Worker<P> {
 		self.resume_point = None;
 		self.send(&["clear"])?;
 		match &selection {
-			Selection::All => self.send(&["add", "/"])?,
-			Selection::Unsorted => self.send(&["findadd", &genreFilter("")])?,
-			Selection::Genre(name) => self.send(&["findadd", &genreFilter(name)])?,
+			Selection::All => self.send(&["add", "/"]).map(|_| ())?,
+			Selection::Unsorted => self.addMatches("genre", "")?,
+			Selection::Genre(name) => self.addMatches("genre", name)?,
+			Selection::Artist(name) => self.addMatches("albumartist", name)?,
+			Selection::Album { title, artist } => self.addAlbum(title, artist)?,
 		};
+		self.send(&["random", "0"])?;
+		self.send(&["repeat", "1"])?;
 		// Shuffling the queue, not MPD's random mode, keeps Previous in order
-		for arguments in [&["random", "0"][..], &["repeat", "1"], &["shuffle"], &["play", "0"]] {
-			self.send(arguments)?;
+		if !matches!(selection, Selection::Album { .. }) {
+			self.send(&["shuffle"])?;
 		}
+		self.send(&["play", "0"])?;
 		self.selection = Some(selection);
+		Ok(())
+	}
+
+	fn addMatches(&mut self, tag: &str, value: &str) -> Result<(), Error> {
+		self.send(&["findadd", &tagFilter(tag, value)]).map(|_| ())
+	}
+
+	fn addAlbum(&mut self, title: &str, artist: &str) -> Result<(), Error> {
+		let filter = format!(
+			"({} AND {})",
+			tagFilter("album", title),
+			tagFilter("albumartist", artist)
+		);
+		for file in sortTracks(&self.send(&["find", &filter])?) {
+			self.send(&["add", &file])?;
+		}
 		Ok(())
 	}
 
@@ -408,8 +435,7 @@ impl<P: Fn(Update)> Worker<P> {
 		}
 		if self.is_updating && getField(&status, "updating_db").is_none() {
 			self.is_updating = false;
-			let genres = self.loadGenres()?;
-			(self.publish)(Update::Genres(genres));
+			self.loadLibrary()?;
 			(self.publish)(Update::Scanning(false));
 		}
 		let song = self.send(&["currentsong"])?;
@@ -476,12 +502,19 @@ impl<P: Fn(Update)> Worker<P> {
 		self.showNotice(notice);
 	}
 
-	fn loadGenres(&mut self) -> Result<Vec<Genre>, Error> {
+	fn loadLibrary(&mut self) -> Result<(), Error> {
 		let stats = self.send(&["stats"])?;
 		let total = getField(&stats, "songs")
 			.and_then(|count| count.parse().ok())
 			.unwrap_or(0);
-		Ok(readGenres(&self.send(&["count", "group", "genre"])?, total))
+		let genres = readGenres(&self.send(&["count", "group", "genre"])?, total);
+		// MPD uses the artist of a song that has no album artist
+		let artists = readArtists(&self.send(&["count", "group", "albumartist"])?);
+		let albums = readAlbums(&self.send(&["list", "album", "group", "albumartist"])?);
+		(self.publish)(Update::Genres(genres));
+		(self.publish)(Update::Artists(artists));
+		(self.publish)(Update::Albums(albums));
+		Ok(())
 	}
 
 	fn loadUpcoming(&mut self, status: &Fields) -> Result<(), Error> {
@@ -547,43 +580,91 @@ fn hasDefaultRoute(routes: &str) -> bool {
 		.any(|route| route.split_whitespace().nth(1) == Some("00000000"))
 }
 
-fn genreFilter(name: &str) -> String {
-	format!("(genre == {})", quote(name))
+fn tagFilter(tag: &str, value: &str) -> String {
+	format!("({tag} == {})", quote(value))
 }
 
-fn readGenres(fields: &Fields, total: u32) -> Vec<Genre> {
+fn sortTracks(fields: &Fields) -> Vec<String> {
+	let mut songs: Vec<_> = fields
+		.chunk_by(|_, (key, _)| key != "file")
+		.map(|song| {
+			let file = getField(song, "file").unwrap_or_default();
+			(readNumber(song, "Disc"), readNumber(song, "Track"), file.to_string())
+		})
+		.collect();
+	songs.sort();
+	songs.into_iter().map(|(_, _, file)| file).collect()
+}
+
+// Some tags hold the total too, such as 3/12
+fn readNumber(song: &[(String, String)], name: &str) -> u32 {
+	let value = getField(song, name).unwrap_or_default();
+	value
+		.split('/')
+		.next()
+		.and_then(|number| number.trim().parse().ok())
+		.unwrap_or(0)
+}
+
+fn readGenres(fields: &Fields, total: u32) -> Vec<Group> {
 	if total == 0 {
 		return Vec::new();
 	}
-	let mut genres = vec![Genre {
+	let all = Group {
 		selection: Selection::All,
 		song_count: total,
-	}];
-	let mut unsorted = None;
+	};
+	let genres = readCounts(fields, "Genre").into_iter().map(|(name, song_count)| Group {
+		selection: if name.is_empty() {
+			Selection::Unsorted
+		} else {
+			Selection::Genre(name)
+		},
+		song_count,
+	});
+	std::iter::once(all).chain(genres).collect()
+}
+
+fn readArtists(fields: &Fields) -> Vec<Group> {
+	let artists = readCounts(fields, "AlbumArtist").into_iter();
+	artists
+		.map(|(name, song_count)| Group {
+			selection: Selection::Artist(name),
+			song_count,
+		})
+		.collect()
+}
+
+fn readCounts(fields: &Fields, tag: &str) -> Vec<(String, u32)> {
+	let mut counts = Vec::new();
 	let mut name = "";
 	for (key, value) in fields {
-		match key.as_str() {
-			"Genre" => name = value,
-			"songs" => {
-				let song_count = value.parse().unwrap_or(0);
-				if name.is_empty() {
-					unsorted = Some(Genre {
-						selection: Selection::Unsorted,
-						song_count,
-					});
-				} else {
-					genres.push(Genre {
-						selection: Selection::Genre(name.to_string()),
-						song_count,
-					});
-				}
-			}
-			_ => {}
+		if key == tag {
+			name = value;
+		} else if key == "songs" {
+			counts.push((name.to_string(), value.parse().unwrap_or(0)));
 		}
 	}
-	genres[1..].sort_by_key(|genre| genre.selection.title().to_lowercase());
-	genres.extend(unsorted);
-	genres
+	counts.retain(|(_, song_count)| *song_count > 0);
+	counts.sort_by_key(|(name, _)| (name.is_empty(), name.to_lowercase()));
+	counts
+}
+
+fn readAlbums(fields: &Fields) -> Vec<Selection> {
+	let mut albums = Vec::new();
+	let mut artist = "";
+	for (key, value) in fields {
+		if key == "AlbumArtist" {
+			artist = value;
+		} else if key == "Album" && !value.is_empty() {
+			albums.push((value.to_string(), artist.to_string()));
+		}
+	}
+	albums.sort_by_key(|(title, artist)| (title.to_lowercase(), artist.to_lowercase()));
+	albums
+		.into_iter()
+		.map(|(title, artist)| Selection::Album { title, artist })
+		.collect()
 }
 
 // The queue repeats, so the songs at its start come after the last one
@@ -627,7 +708,7 @@ fn readPlaying(status: &Fields, song: &Fields, selection: Option<&Selection>) ->
 		file: file.to_string(),
 		title: readTitle(song),
 		artist: getField(song, "Artist").unwrap_or_default().to_string(),
-		genre: selection.map_or("", Selection::title).to_string(),
+		selection: selection.cloned(),
 		is_playing: getField(status, "state") == Some("play"),
 		elapsed: seconds("elapsed"),
 		duration: seconds("duration"),
@@ -670,6 +751,41 @@ mod tests {
 			.collect();
 		assert_eq!(titles, [("All Music", 6), ("Jazz", 1), ("rock", 2), ("Unsorted", 3)]);
 		assert!(readGenres(&Fields::new(), 0).is_empty());
+	}
+
+	#[test]
+	fn listsAlbumsWithTheirArtist() {
+		let albums = readAlbums(&fields(&[
+			("AlbumArtist", "Boston"),
+			("Album", ""),
+			("Album", "Third Stage"),
+			("AlbumArtist", "Someone"),
+			("Album", "a first one"),
+		]));
+		let album = |title: &str, artist: &str| Selection::Album {
+			title: title.into(),
+			artist: artist.into(),
+		};
+		assert_eq!(
+			albums,
+			[album("a first one", "Someone"), album("Third Stage", "Boston")]
+		);
+	}
+
+	#[test]
+	fn sortsTracksByDiscAndNumber() {
+		let files = sortTracks(&fields(&[
+			("file", "a"),
+			("Track", "10/12"),
+			("Disc", "1"),
+			("file", "b"),
+			("Track", "1"),
+			("Disc", "2"),
+			("file", "c"),
+			("Track", "2/12"),
+			("Disc", "1"),
+		]));
+		assert_eq!(files, ["c", "a", "b"]);
 	}
 
 	#[test]
@@ -866,6 +982,39 @@ mod tests {
 			]
 		);
 
+		let Update::Artists(artists) = harness.waitFor("artists", |update| matches!(update, Update::Artists(_))) else {
+			unreachable!()
+		};
+		let names: Vec<_> = artists
+			.iter()
+			.map(|artist| (artist.selection.title(), artist.song_count))
+			.collect();
+		assert_eq!(
+			names,
+			[("Low Pass Filter", 1), ("Someone", 1), ("The Sines", 3), ("Unknown", 1)]
+		);
+		let tones = Selection::Album {
+			title: "Tones".into(),
+			artist: "The Sines".into(),
+		};
+		harness.waitFor(
+			"albums",
+			|update| matches!(update, Update::Albums(albums) if *albums == [tones.clone()]),
+		);
+
+		harness.requests.send(Request::Play(tones)).unwrap();
+		harness.waitForSong("track 1", |playing| playing.title == "Green Tone" && playing.is_playing);
+		harness.requests.send(Request::Next).unwrap();
+		harness.waitForSong("track 2", |playing| playing.title == "Blue Tone");
+		harness
+			.requests
+			.send(Request::Play(Selection::Artist("The Sines".into())))
+			.unwrap();
+		harness.waitFor(
+			"the other songs of the artist",
+			|update| matches!(update, Update::Upcoming(songs) if songs.len() == 2),
+		);
+
 		for (selection, title) in [
 			(Selection::Genre("Rock \"n\" Roll".into()), "Quoted"),
 			(Selection::Unsorted, "No Genre Here"),
@@ -898,7 +1047,9 @@ mod tests {
 			.requests
 			.send(Request::Play(Selection::Genre("Jazz".into())))
 			.unwrap();
-		let first = harness.waitForSong("Jazz", |playing| playing.genre == "Jazz" && playing.is_playing);
+		let first = harness.waitForSong("Jazz", |playing| {
+			playing.selection == Some(Selection::Genre("Jazz".into())) && playing.is_playing
+		});
 		harness.requests.send(Request::Next).unwrap();
 		let second = harness.waitForSong("next", |playing| playing.file != first.file);
 		harness.requests.send(Request::Previous).unwrap();
