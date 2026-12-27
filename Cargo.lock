@@ -1475,6 +1475,7 @@ name = "hi-pi"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "drm",
  "image",
  "serde",
  "slint",

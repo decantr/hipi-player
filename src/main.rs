@@ -2,6 +2,8 @@ mod backlight;
 mod config;
 mod cover;
 mod dac;
+#[cfg(target_os = "linux")]
+mod display;
 mod mpd;
 mod settings;
 mod sources;
@@ -97,7 +99,11 @@ fn connectScreen(app: &App, config: &config::Config) {
 	// The app may have stopped while the screen was asleep
 	setBacklight(Path::new(BACKLIGHTS), true);
 	app.set_sleep_after(i64::from(config.sleep_minutes) * 60_000);
-	app.on_sleep_changed(|is_asleep| setBacklight(Path::new(BACKLIGHTS), !is_asleep));
+	app.on_set_screen_power(|is_on| {
+		#[cfg(target_os = "linux")]
+		display::setDisplayPower(is_on);
+		setBacklight(Path::new(BACKLIGHTS), is_on);
+	});
 
 	let data_dir = config.data_dir.clone();
 	app.set_shows_status_bar(readSetting(&data_dir, "status-bar").as_deref() != Some("off"));
@@ -277,6 +283,9 @@ mod tests {
 		let screen = Screen::new();
 		let app = &screen.app;
 		app.set_sleep_after(600_000);
+		let powers = Rc::new(std::cell::RefCell::new(Vec::new()));
+		let seen = powers.clone();
+		app.on_set_screen_power(move |is_on| seen.borrow_mut().push(is_on));
 		let wait = |minutes: u64| screen.wait(Duration::from_secs(minutes * 60));
 		let tap = |x: f32, y: f32| screen.tap(x, y);
 
@@ -286,9 +295,13 @@ mod tests {
 		assert!(!app.get_is_asleep(), "a touch should restart the wait");
 		wait(2);
 		assert!(app.get_is_asleep());
+		assert!(powers.borrow().is_empty(), "the black frame must be shown first");
+		screen.wait(Duration::from_secs(1));
+		assert_eq!(*powers.borrow(), [false]);
 
 		tap(570.0, 56.0);
 		assert!(!app.get_is_asleep());
+		assert_eq!(*powers.borrow(), [false, true]);
 		assert!(
 			app.get_page() == Page::Genres,
 			"the first touch should only wake the screen"
@@ -305,7 +318,12 @@ mod tests {
 		wait(2);
 		assert!(app.get_is_asleep());
 
-		tap(570.0, 56.0);
+		screen.wait(Duration::from_secs(1));
+		screen.window.dispatch_event(WindowEvent::PointerMoved {
+			position: slint::LogicalPosition::new(300.0, 200.0),
+		});
+		assert!(!app.get_is_asleep(), "moving a mouse should wake the screen");
+		assert_eq!(*powers.borrow(), [false, true, false, true]);
 		app.set_sleep_after(0);
 		wait(60);
 		assert!(!app.get_is_asleep(), "0 should turn sleep off");

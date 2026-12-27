@@ -461,6 +461,7 @@ export component App inherits Window {
 	in-out property <bool> shows-status-bar: true;
 	in property <duration> sleep-after;
 	out property <bool> is-asleep;
+	property <bool> is-screen-off;
 	in-out property <Page> page: Page.genres;
 	callback play-genre(GenreItem);
 	callback play-song(string);
@@ -469,7 +470,7 @@ export component App inherits Window {
 	callback previous;
 	callback pick-dac(string);
 	callback rescan;
-	callback sleep-changed(bool);
+	callback set-screen-power(bool);
 	callback status-bar-changed(bool);
 
 	idle-timer := Timer {
@@ -484,11 +485,27 @@ export component App inherits Window {
 		}
 	}
 
-	changed is-asleep => { root.sleep-changed(root.is-asleep); }
+	// Drawing on a screen that is off stops the app, so the last black frame must be shown first
+	Timer {
+		interval: 500ms;
+		running: root.is-asleep && !root.is-screen-off;
+		triggered => {
+			root.is-screen-off = true;
+			root.set-screen-power(false);
+		}
+	}
+
+	function wake() {
+		if (root.is-screen-off) {
+			root.is-screen-off = false;
+			root.set-screen-power(true);
+		}
+		root.is-asleep = false;
+	}
 
 	changed is-playing => {
 		if (root.is-playing) {
-			root.is-asleep = false;
+			root.wake();
 		}
 	}
 
@@ -538,6 +555,8 @@ export component App inherits Window {
 
 	// A touch area around everything also sees the touches that its children handle
 	activity := TouchArea {
+		visible: !root.is-asleep;
+
 		changed has-hover => { root.noteActivity(); }
 		changed mouse-x => { root.noteActivity(); }
 		changed mouse-y => { root.noteActivity(); }
@@ -639,7 +658,7 @@ export component App inherits Window {
 
 		TouchArea {
 			mouse-cursor: MouseCursor.none;
-			clicked => { root.is-asleep = false; }
+			pointer-event => { root.wake(); }
 		}
 	}
 }
