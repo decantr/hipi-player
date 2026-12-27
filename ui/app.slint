@@ -1,0 +1,361 @@
+import { Theme, IconButton, Tile, Header } from "theme.slint";
+
+export enum GenreKind { all, tagged, unsorted }
+export enum Page { genres, playing, settings }
+
+export struct GenreItem {
+	title: string,
+	song-count: int,
+	kind: GenreKind,
+}
+
+export struct DacItem {
+	id: string,
+	name: string,
+	is-current: bool,
+}
+
+component GenrePage {
+	in property <[GenreItem]> genres;
+	in property <bool> has-song;
+	in property <bool> is-playing;
+	in property <string> song-title;
+	in property <string> song-genre;
+	callback play-genre(GenreItem);
+	callback open-playing;
+	callback open-settings;
+
+	property <length> gap: 10px;
+	property <int> columns: root.width > root.height ? 2 : 1;
+	property <length> tile-width: (root.width - 32px - root.gap * (root.columns - 1)) / root.columns;
+
+	VerticalLayout {
+		Header {
+			title: "Genres";
+			icon: @image-url("icons/menu.svg");
+			clicked => { root.open-settings(); }
+		}
+
+		Flickable {
+			vertical-stretch: 1;
+			content-width: self.width;
+			content-height: ceil(root.genres.length / root.columns) * (64px + root.gap) + root.gap;
+
+			for genre[index] in root.genres: Tile {
+				x: 16px + mod(index, root.columns) * (root.tile-width + root.gap);
+				y: floor(index / root.columns) * (64px + root.gap);
+				width: root.tile-width;
+				title: genre.title;
+				detail: genre.song-count;
+				is-active: root.has-song && genre.title == root.song-genre;
+				clicked => { root.play-genre(genre); }
+			}
+		}
+
+		if root.has-song: Rectangle {
+			height: 60px;
+			background: bar-touch.pressed ? Theme.pressed : Theme.surface;
+
+			bar-touch := TouchArea {
+				clicked => { root.open-playing(); }
+			}
+
+			HorizontalLayout {
+				padding-left: 20px;
+				padding-right: 20px;
+				spacing: 14px;
+
+				VerticalLayout {
+					alignment: center;
+
+					Image {
+						width: 20px;
+						height: 20px;
+						source: root.is-playing ? @image-url("icons/play.svg") : @image-url("icons/pause.svg");
+						colorize: Theme.accent;
+					}
+				}
+
+				Text {
+					text: root.song-title;
+					color: Theme.text;
+					font-size: 17px;
+					vertical-alignment: center;
+					overflow: elide;
+					horizontal-stretch: 1;
+				}
+			}
+		}
+	}
+}
+
+component PlayingPage {
+	in property <image> cover;
+	in property <bool> has-cover;
+	in property <bool> is-playing;
+	in property <string> song-title;
+	in property <string> song-artist;
+	in property <string> song-genre;
+	in property <int> elapsed;
+	in property <int> duration;
+	callback back;
+	callback toggle-play;
+	callback next;
+	callback previous;
+
+	pure function formatTime(seconds: int) -> string {
+		return floor(seconds / 60) + ":" + (mod(seconds, 60) < 10 ? "0" : "") + mod(seconds, 60);
+	}
+
+	VerticalLayout {
+		Header {
+			title: root.song-genre;
+			icon: @image-url("icons/back.svg");
+			clicked => { root.back(); }
+		}
+
+		HorizontalLayout {
+			padding-left: 20px;
+			padding-right: 20px;
+			padding-bottom: 20px;
+			spacing: 24px;
+			vertical-stretch: 1;
+
+			cover-box := Rectangle {
+				width: min(root.height - 84px, root.width * 0.45);
+				background: Theme.surface;
+				border-radius: 10px;
+				clip: true;
+
+				if root.has-cover: Image {
+					width: 100%;
+					height: 100%;
+					source: root.cover;
+					image-fit: ImageFit.cover;
+				}
+
+				if !root.has-cover: Image {
+					width: 35%;
+					source: @image-url("icons/note.svg");
+					colorize: Theme.pressed;
+				}
+			}
+
+			VerticalLayout {
+				horizontal-stretch: 1;
+				spacing: 6px;
+
+				Text {
+					text: root.song-title;
+					color: Theme.text;
+					font-size: 24px;
+					font-weight: 700;
+					wrap: word-wrap;
+					overflow: elide;
+					max-height: 64px;
+				}
+
+				Text {
+					text: root.song-artist;
+					color: Theme.muted;
+					font-size: 18px;
+					overflow: elide;
+				}
+
+				Rectangle {
+					vertical-stretch: 1;
+				}
+
+				Rectangle {
+					height: 4px;
+					border-radius: 2px;
+					background: Theme.pressed;
+
+					Rectangle {
+						x: 0;
+						width: root.duration > 0 ? parent.width * min(1, root.elapsed / root.duration) : 0px;
+						border-radius: 2px;
+						background: Theme.accent;
+					}
+				}
+
+				HorizontalLayout {
+					alignment: space-between;
+
+					Text {
+						text: root.formatTime(root.elapsed);
+						color: Theme.muted;
+						font-size: 14px;
+					}
+
+					Text {
+						text: root.formatTime(root.duration);
+						color: Theme.muted;
+						font-size: 14px;
+					}
+				}
+
+				HorizontalLayout {
+					alignment: space-around;
+
+					IconButton {
+						icon: @image-url("icons/previous.svg");
+						clicked => { root.previous(); }
+					}
+
+					IconButton {
+						is-primary: true;
+						icon: root.is-playing ? @image-url("icons/pause.svg") : @image-url("icons/play.svg");
+						clicked => { root.toggle-play(); }
+					}
+
+					IconButton {
+						icon: @image-url("icons/next.svg");
+						clicked => { root.next(); }
+					}
+				}
+			}
+		}
+	}
+}
+
+component SettingsPage {
+	in property <[DacItem]> dacs;
+	callback back;
+	callback pick-dac(string);
+	callback rescan;
+
+	VerticalLayout {
+		Header {
+			title: "Settings";
+			icon: @image-url("icons/back.svg");
+			clicked => { root.back(); }
+		}
+
+		Flickable {
+			vertical-stretch: 1;
+			content-width: self.width;
+			content-height: content.preferred-height;
+
+			content := VerticalLayout {
+				width: parent.width;
+				padding-left: 16px;
+				padding-right: 16px;
+				padding-bottom: 16px;
+				spacing: 10px;
+				alignment: start;
+
+				Text {
+					text: root.dacs.length > 0 ? "Output" : "Output: no DAC is connected";
+					color: Theme.muted;
+					font-size: 15px;
+				}
+
+				for dac in root.dacs: Tile {
+					title: dac.name;
+					detail: dac.is-current ? "In use" : "";
+					is-active: dac.is-current;
+					clicked => { root.pick-dac(dac.id); }
+				}
+
+				Text {
+					text: "Library";
+					color: Theme.muted;
+					font-size: 15px;
+				}
+
+				Tile {
+					title: "Scan for new music";
+					clicked => { root.rescan(); root.back(); }
+				}
+			}
+		}
+	}
+}
+
+export component App inherits Window {
+	in property <[GenreItem]> genres;
+	in property <[DacItem]> dacs;
+	in property <string> notice;
+	in property <bool> has-song;
+	in property <bool> is-playing;
+	in property <string> song-title;
+	in property <string> song-artist;
+	in property <string> song-genre;
+	in property <int> elapsed;
+	in property <int> duration;
+	in property <image> cover;
+	in property <bool> has-cover;
+	in-out property <Page> page: Page.genres;
+	callback play-genre(GenreItem);
+	callback toggle-play;
+	callback next;
+	callback previous;
+	callback pick-dac(string);
+	callback rescan;
+
+	title: "hi-pi";
+	preferred-width: 640px;
+	preferred-height: 360px;
+	background: Theme.background;
+	default-font-family: "Noto Sans";
+
+	VerticalLayout {
+		if root.notice != "": Rectangle {
+			height: 36px;
+			background: Theme.accent;
+
+			Text {
+				width: parent.width - 32px;
+				text: root.notice;
+				color: Theme.background;
+				font-size: 15px;
+				font-weight: 600;
+				overflow: elide;
+			}
+		}
+
+		Rectangle {
+			vertical-stretch: 1;
+
+			if root.page == Page.genres: GenrePage {
+				width: 100%;
+				height: 100%;
+				genres: root.genres;
+				has-song: root.has-song;
+				is-playing: root.is-playing;
+				song-title: root.song-title;
+				song-genre: root.song-genre;
+				play-genre(genre) => { root.play-genre(genre); root.page = Page.playing; }
+				open-playing => { root.page = Page.playing; }
+				open-settings => { root.page = Page.settings; }
+			}
+
+			if root.page == Page.playing: PlayingPage {
+				width: 100%;
+				height: 100%;
+				cover: root.cover;
+				has-cover: root.has-cover;
+				is-playing: root.is-playing;
+				song-title: root.song-title;
+				song-artist: root.song-artist;
+				song-genre: root.song-genre;
+				elapsed: root.elapsed;
+				duration: root.duration;
+				back => { root.page = Page.genres; }
+				toggle-play => { root.toggle-play(); }
+				next => { root.next(); }
+				previous => { root.previous(); }
+			}
+
+			if root.page == Page.settings: SettingsPage {
+				width: 100%;
+				height: 100%;
+				dacs: root.dacs;
+				back => { root.page = Page.genres; }
+				pick-dac(id) => { root.pick-dac(id); }
+				rescan => { root.rescan(); }
+			}
+		}
+	}
+}

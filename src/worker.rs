@@ -1,0 +1,636 @@
+use crate::config::Config;
+use crate::dac::{chooseCard, listCards, Card};
+use crate::mpd::{getField, musicDir, quote, stateFile, Error, Fields, Output, Server};
+use crate::sources::{linkSources, listAvailable};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::Duration;
+
+const TICK: Duration = Duration::from_millis(500);
+const TICKS_PER_CHECK: u32 = 4;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Selection {
+	All,
+	Unsorted,
+	Genre(String),
+}
+
+impl Selection {
+	pub fn title(&self) -> &str {
+		match self {
+			Selection::All => "All music",
+			Selection::Unsorted => "Unsorted",
+			Selection::Genre(name) => name,
+		}
+	}
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Genre {
+	pub selection: Selection,
+	pub song_count: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Playing {
+	pub file: String,
+	pub title: String,
+	pub artist: String,
+	pub genre: String,
+	pub is_playing: bool,
+	pub elapsed: u32,
+	pub duration: u32,
+}
+
+pub enum Request {
+	Play(Selection),
+	TogglePlay,
+	Next,
+	Previous,
+	PickDac(String),
+	Rescan,
+	Quit,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Update {
+	Genres(Vec<Genre>),
+	Playing(Playing),
+	Cover(Vec<u8>),
+	Dacs { cards: Vec<Card>, current: Option<String> },
+	Notice(String),
+}
+
+pub struct Worker<P: Fn(Update)> {
+	config: Config,
+	asound: PathBuf,
+	port: u16,
+	outputFor: fn(&Card) -> Output,
+	publish: P,
+	server: Option<Server>,
+	cards: Vec<Card>,
+	current: Option<Card>,
+	picked: Option<String>,
+	available: Vec<String>,
+	selection: Option<Selection>,
+	playing: Playing,
+	notice: String,
+	is_updating: bool,
+}
+
+impl<P: Fn(Update)> Worker<P> {
+	pub fn new(config: Config, asound: PathBuf, port: u16, outputFor: fn(&Card) -> Output, publish: P) -> Self {
+		let picked = fs::read_to_string(pickedFile(&config.data_dir))
+			.ok()
+			.map(|id| id.trim().to_string());
+		Worker {
+			config,
+			asound,
+			port,
+			outputFor,
+			publish,
+			server: None,
+			cards: Vec::new(),
+			current: None,
+			picked,
+			available: Vec::new(),
+			selection: None,
+			playing: Playing::default(),
+			notice: String::new(),
+			is_updating: false,
+		}
+	}
+
+	pub fn run(mut self, requests: Receiver<Request>) {
+		// The player must start silent, so the queue from before a power cut is dropped
+		let _ = fs::remove_file(stateFile(&self.config.data_dir));
+		let mut tick = 0;
+		loop {
+			if tick % TICKS_PER_CHECK == 0 {
+				self.checkHardware();
+			}
+			tick = tick.wrapping_add(1);
+			let result = self.refresh();
+			self.report(result);
+			match requests.recv_timeout(TICK) {
+				Ok(Request::Quit) | Err(RecvTimeoutError::Disconnected) => break,
+				Ok(request) => {
+					let result = self.handle(request);
+					self.report(result);
+				}
+				Err(RecvTimeoutError::Timeout) => {}
+			}
+		}
+		self.stopServer();
+	}
+
+	fn report(&mut self, result: Result<(), Error>) {
+		let Err(error) = result else { return };
+		if matches!(error, Error::Io(_)) {
+			self.stopServer();
+		}
+		let message = error.to_string();
+		if message != self.notice {
+			eprintln!("!! {message}");
+		}
+		if self.server.is_none() {
+			self.showNotice(message);
+		}
+	}
+
+	fn showNotice(&mut self, notice: String) {
+		if notice != self.notice {
+			self.notice = notice.clone();
+			(self.publish)(Update::Notice(notice));
+		}
+	}
+
+	fn send(&mut self, arguments: &[&str]) -> Result<Fields, Error> {
+		if self.server.is_none() {
+			let output = self.current.as_ref().map_or(Output::Silent, self.outputFor);
+			self.server = Some(Server::start(&self.config.data_dir, self.port, &output)?);
+			self.startUpdate()?;
+		}
+		let server = self.server.as_mut().expect("server was started above");
+		server.client.run(arguments)
+	}
+
+	fn stopServer(&mut self) {
+		if let Some(server) = self.server.take() {
+			server.stop();
+		}
+	}
+
+	fn startUpdate(&mut self) -> Result<(), Error> {
+		self.is_updating = true;
+		self.send(&["update"]).map(|_| ())
+	}
+
+	fn checkHardware(&mut self) {
+		let available = listAvailable(&self.config.sources);
+		if available != self.available || self.server.is_none() {
+			let has_lost_source = self.available.iter().any(|name| !available.contains(name));
+			if let Err(error) = linkSources(&musicDir(&self.config.data_dir), &self.config.sources, &available) {
+				eprintln!("!! could not link the sources: {error}");
+				return;
+			}
+			self.available = available;
+			let mut result = Ok(());
+			if has_lost_source {
+				self.selection = None;
+				result = self.send(&["clear"]).map(|_| ());
+			}
+			let result = result.and_then(|_| self.startUpdate());
+			self.report(result);
+		}
+
+		let cards = listCards(&self.asound);
+		if cards != self.cards {
+			self.cards = cards;
+			self.publishDacs();
+		}
+		let is_connected = self
+			.current
+			.as_ref()
+			.is_some_and(|current| self.cards.contains(current));
+		if !(is_connected && self.playing.is_playing) {
+			let chosen = chooseCard(&self.cards, self.picked.as_deref(), &self.config.dacs).cloned();
+			self.useCard(chosen, false);
+		}
+	}
+
+	fn useCard(&mut self, card: Option<Card>, resume: bool) {
+		if card == self.current {
+			return;
+		}
+		self.current = card;
+		self.stopServer();
+		if resume {
+			let result = self.send(&["pause", "0"]).map(|_| ());
+			self.report(result);
+		}
+		self.publishDacs();
+	}
+
+	fn publishDacs(&self) {
+		let current = self.current.as_ref().map(|card| card.id.clone());
+		(self.publish)(Update::Dacs {
+			cards: self.cards.clone(),
+			current,
+		});
+	}
+
+	fn handle(&mut self, request: Request) -> Result<(), Error> {
+		match request {
+			Request::Play(selection) => self.play(selection)?,
+			Request::TogglePlay if self.playing.is_playing => {
+				self.send(&["pause", "1"])?;
+			}
+			Request::TogglePlay if self.current.is_some() => {
+				self.send(&["play"])?;
+			}
+			Request::Next if self.current.is_some() => {
+				self.send(&["next"])?;
+			}
+			Request::Previous if self.current.is_some() => {
+				self.send(&["previous"])?;
+			}
+			Request::PickDac(id) => {
+				if let Err(error) = fs::write(pickedFile(&self.config.data_dir), &id) {
+					eprintln!("!! could not save the DAC: {error}");
+				}
+				let card = self.cards.iter().find(|card| card.id == id).cloned();
+				self.picked = Some(id);
+				if card.is_some() {
+					self.useCard(card, self.playing.is_playing);
+				}
+			}
+			Request::Rescan => self.startUpdate()?,
+			Request::TogglePlay | Request::Next | Request::Previous | Request::Quit => {}
+		}
+		Ok(())
+	}
+
+	fn play(&mut self, selection: Selection) -> Result<(), Error> {
+		if self.current.is_none() {
+			return Ok(());
+		}
+		self.send(&["clear"])?;
+		match &selection {
+			Selection::All => self.send(&["add", "/"])?,
+			Selection::Unsorted => self.send(&["findadd", &genreFilter("")])?,
+			Selection::Genre(name) => self.send(&["findadd", &genreFilter(name)])?,
+		};
+		// Shuffling the queue, not MPD's random mode, keeps Previous in order
+		for arguments in [&["random", "0"][..], &["repeat", "1"], &["shuffle"], &["play", "0"]] {
+			self.send(arguments)?;
+		}
+		self.selection = Some(selection);
+		Ok(())
+	}
+
+	fn refresh(&mut self) -> Result<(), Error> {
+		let status = self.send(&["status"])?;
+		if self.is_updating && getField(&status, "updating_db").is_none() {
+			self.is_updating = false;
+			let genres = self.loadGenres()?;
+			(self.publish)(Update::Genres(genres));
+		}
+		let song = self.send(&["currentsong"])?;
+		let playing = readPlaying(&status, &song, self.selection.as_ref());
+		let has_new_song = playing.file != self.playing.file;
+		if playing != self.playing {
+			self.playing = playing.clone();
+			(self.publish)(Update::Playing(playing));
+		}
+		self.updateNotice(&status);
+		if has_new_song {
+			self.loadCover()?;
+		}
+		Ok(())
+	}
+
+	fn updateNotice(&mut self, status: &Fields) {
+		let notice = if self.current.is_none() {
+			"No DAC is connected".to_string()
+		} else if self.available.is_empty() {
+			let names: Vec<_> = self.config.sources.iter().map(|source| source.name.as_str()).collect();
+			format!("No music found. Connect: {}", names.join(", "))
+		} else if let Some(error) = getField(status, "error") {
+			error.to_string()
+		} else {
+			String::new()
+		};
+		self.showNotice(notice);
+	}
+
+	fn loadGenres(&mut self) -> Result<Vec<Genre>, Error> {
+		let stats = self.send(&["stats"])?;
+		let total = getField(&stats, "songs")
+			.and_then(|count| count.parse().ok())
+			.unwrap_or(0);
+		Ok(readGenres(&self.send(&["count", "group", "genre"])?, total))
+	}
+
+	fn loadCover(&mut self) -> Result<(), Error> {
+		let mut cover = Vec::new();
+		if let (Some(server), false) = (self.server.as_mut(), self.playing.file.is_empty()) {
+			cover = match server.client.readCover(&self.playing.file) {
+				Err(Error::Rejected(_)) => Vec::new(),
+				result => result?,
+			};
+		}
+		(self.publish)(Update::Cover(cover));
+		Ok(())
+	}
+}
+
+fn pickedFile(data_dir: &Path) -> PathBuf {
+	data_dir.join("dac")
+}
+
+fn genreFilter(name: &str) -> String {
+	format!("(genre == {})", quote(name))
+}
+
+fn readGenres(fields: &Fields, total: u32) -> Vec<Genre> {
+	if total == 0 {
+		return Vec::new();
+	}
+	let mut genres = vec![Genre {
+		selection: Selection::All,
+		song_count: total,
+	}];
+	let mut unsorted = None;
+	let mut name = "";
+	for (key, value) in fields {
+		match key.as_str() {
+			"Genre" => name = value,
+			"songs" => {
+				let song_count = value.parse().unwrap_or(0);
+				if name.is_empty() {
+					unsorted = Some(Genre {
+						selection: Selection::Unsorted,
+						song_count,
+					});
+				} else {
+					genres.push(Genre {
+						selection: Selection::Genre(name.to_string()),
+						song_count,
+					});
+				}
+			}
+			_ => {}
+		}
+	}
+	genres[1..].sort_by_key(|genre| genre.selection.title().to_lowercase());
+	genres.extend(unsorted);
+	genres
+}
+
+fn readPlaying(status: &Fields, song: &Fields, selection: Option<&Selection>) -> Playing {
+	let Some(file) = getField(song, "file") else {
+		return Playing::default();
+	};
+	let seconds = |name| {
+		getField(status, name)
+			.and_then(|value| value.parse::<f64>().ok())
+			.unwrap_or(0.0) as u32
+	};
+	let file_name = Path::new(file).file_stem().unwrap_or_default().to_string_lossy();
+	Playing {
+		file: file.to_string(),
+		title: getField(song, "Title").unwrap_or(&file_name).to_string(),
+		artist: getField(song, "Artist").unwrap_or_default().to_string(),
+		genre: selection.map_or("", Selection::title).to_string(),
+		is_playing: getField(status, "state") == Some("play"),
+		elapsed: seconds("elapsed"),
+		duration: seconds("duration"),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::config::Source;
+	use std::process::Command;
+	use std::sync::mpsc::{channel, Sender};
+	use std::thread;
+	use std::time::Instant;
+
+	fn fields(pairs: &[(&str, &str)]) -> Fields {
+		pairs
+			.iter()
+			.map(|(key, value)| (key.to_string(), value.to_string()))
+			.collect()
+	}
+
+	#[test]
+	fn putsAllFirstAndUnsortedLast() {
+		let counts = fields(&[
+			("Genre", ""),
+			("songs", "3"),
+			("Genre", "rock"),
+			("songs", "2"),
+			("Genre", "Jazz"),
+			("songs", "1"),
+		]);
+		let genres = readGenres(&counts, 6);
+		let titles: Vec<_> = genres
+			.iter()
+			.map(|genre| (genre.selection.title(), genre.song_count))
+			.collect();
+		assert_eq!(titles, [("All music", 6), ("Jazz", 1), ("rock", 2), ("Unsorted", 3)]);
+		assert!(readGenres(&Fields::new(), 0).is_empty());
+	}
+
+	struct Harness {
+		folder: PathBuf,
+		requests: Sender<Request>,
+		updates: Receiver<Update>,
+	}
+
+	impl Harness {
+		fn waitFor(&self, what: &str, matches: impl Fn(&Update) -> bool) -> Update {
+			let deadline = Instant::now() + Duration::from_secs(15);
+			while let Ok(update) = self
+				.updates
+				.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+			{
+				if matches(&update) {
+					return update;
+				}
+			}
+			panic!("timed out waiting for {what}");
+		}
+
+		fn waitForSong(&self, what: &str, matches: impl Fn(&Playing) -> bool) -> Playing {
+			match self.waitFor(
+				what,
+				|update| matches!(update, Update::Playing(playing) if matches(playing)),
+			) {
+				Update::Playing(playing) => playing,
+				_ => unreachable!(),
+			}
+		}
+
+		fn setCards(&self, ids: &[&str]) {
+			let lines: String = ids
+				.iter()
+				.map(|id| format!(" 0 [{id}]: USB-Audio - {id} DAC\n"))
+				.collect();
+			for id in ids {
+				fs::create_dir_all(self.folder.join("asound").join(id)).unwrap();
+				fs::write(self.folder.join("asound").join(id).join("usbid"), "").unwrap();
+			}
+			fs::write(self.folder.join("asound/cards"), lines).unwrap();
+		}
+	}
+
+	#[test]
+	fn showsWhyMpdDidNotStart() {
+		let folder = std::env::temp_dir().join(format!("hi-pi-no-mpd-{}", std::process::id()));
+		fs::create_dir_all(&folder).unwrap();
+		let config = Config {
+			rotation: 0,
+			data_dir: folder.clone(),
+			dacs: Vec::new(),
+			sources: Vec::new(),
+		};
+		let busy_port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let port = busy_port.local_addr().unwrap().port();
+		let (requests, received) = channel();
+		let (publish, updates) = channel();
+		let worker = Worker::new(
+			config,
+			folder.join("asound"),
+			port,
+			|_| Output::Silent,
+			move |update| {
+				let _ = publish.send(update);
+			},
+		);
+		requests.send(Request::Quit).unwrap();
+		worker.run(received);
+		let has_notice = updates
+			.iter()
+			.any(|update| matches!(update, Update::Notice(notice) if notice.contains("already in use")));
+		fs::remove_dir_all(&folder).unwrap();
+		assert!(has_notice);
+	}
+
+	#[test]
+	#[ignore = "needs mpd and ffmpeg"]
+	fn playsMusicWithRealMpd() {
+		let folder = std::env::temp_dir().join(format!("hi-pi-worker-{}", std::process::id()));
+		let script = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/test-songs.sh");
+		assert!(Command::new("sh")
+			.arg(script)
+			.arg(folder.join("usb"))
+			.status()
+			.unwrap()
+			.success());
+		fs::create_dir_all(folder.join("data")).unwrap();
+		fs::create_dir_all(folder.join("asound")).unwrap();
+		let config = Config {
+			rotation: 0,
+			data_dir: folder.join("data"),
+			dacs: vec!["Audio".into()],
+			sources: vec![Source {
+				name: "USB".into(),
+				path: folder.join("usb"),
+			}],
+		};
+		let (requests, received) = channel();
+		let (publish, updates) = channel();
+		let harness = Harness {
+			folder: folder.clone(),
+			requests,
+			updates,
+		};
+		harness.setCards(&["PS100", "Audio"]);
+		let worker = Worker::new(
+			config,
+			folder.join("asound"),
+			16600,
+			|_| Output::Silent,
+			move |update| {
+				let _ = publish.send(update);
+			},
+		);
+		let thread = thread::spawn(move || worker.run(received));
+
+		let Update::Genres(genres) = harness.waitFor(
+			"genres",
+			|update| matches!(update, Update::Genres(genres) if !genres.is_empty()),
+		) else {
+			unreachable!()
+		};
+		let titles: Vec<_> = genres
+			.iter()
+			.map(|genre| (genre.selection.title(), genre.song_count))
+			.collect();
+		assert_eq!(
+			titles,
+			[
+				("All music", 6),
+				("Drum & Bass", 1),
+				("Electronic", 1),
+				("Jazz", 2),
+				("Rock \"n\" Roll", 1),
+				("Unsorted", 1)
+			]
+		);
+
+		for (selection, title) in [
+			(Selection::Genre("Rock \"n\" Roll".into()), "Quoted"),
+			(Selection::Unsorted, "No Genre Here"),
+		] {
+			harness.requests.send(Request::Play(selection)).unwrap();
+			harness.waitForSong(title, |playing| playing.title == title && playing.is_playing);
+			harness.waitFor(
+				"cover",
+				|update| matches!(update, Update::Cover(cover) if cover.starts_with(&[0xff, 0xd8])),
+			);
+		}
+
+		harness
+			.requests
+			.send(Request::Play(Selection::Genre("Jazz".into())))
+			.unwrap();
+		let first = harness.waitForSong("Jazz", |playing| playing.genre == "Jazz" && playing.is_playing);
+		harness.requests.send(Request::Next).unwrap();
+		let second = harness.waitForSong("next", |playing| playing.file != first.file);
+		harness.requests.send(Request::Previous).unwrap();
+		harness.waitForSong("previous", |playing| playing.file == first.file);
+		assert_ne!(first.file, second.file);
+
+		harness.requests.send(Request::TogglePlay).unwrap();
+		harness.waitForSong("pause", |playing| !playing.is_playing);
+		harness.requests.send(Request::TogglePlay).unwrap();
+		harness.waitForSong("resume", |playing| playing.is_playing);
+
+		harness.requests.send(Request::PickDac("PS100".into())).unwrap();
+		harness.waitFor(
+			"DAC switch",
+			|update| matches!(update, Update::Dacs { current: Some(id), .. } if id == "PS100"),
+		);
+		harness.waitForSong("music after the switch", |playing| {
+			playing.is_playing && playing.file == first.file
+		});
+
+		harness.setCards(&["Audio"]);
+		harness.waitFor(
+			"fallback DAC",
+			|update| matches!(update, Update::Dacs { current: Some(id), .. } if id == "Audio"),
+		);
+		harness.waitForSong("silence after unplugging", |playing| !playing.is_playing);
+		harness.setCards(&[]);
+		harness.waitFor(
+			"no DAC notice",
+			|update| matches!(update, Update::Notice(notice) if notice.contains("No DAC")),
+		);
+		harness.setCards(&["Audio"]);
+		harness.waitFor(
+			"DAC notice to clear",
+			|update| matches!(update, Update::Notice(notice) if notice.is_empty()),
+		);
+
+		fs::rename(folder.join("usb"), folder.join("unplugged")).unwrap();
+		harness.waitFor(
+			"empty library",
+			|update| matches!(update, Update::Genres(genres) if genres.is_empty()),
+		);
+		fs::rename(folder.join("unplugged"), folder.join("usb")).unwrap();
+		harness.waitFor(
+			"library to return",
+			|update| matches!(update, Update::Genres(genres) if genres.len() == 6),
+		);
+
+		harness.requests.send(Request::Quit).unwrap();
+		thread.join().unwrap();
+		fs::remove_dir_all(&folder).unwrap();
+	}
+}

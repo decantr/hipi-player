@@ -1,0 +1,235 @@
+use std::fmt;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const CHUNK_SIZE: &str = "262144";
+const MAX_COVER_SIZE: usize = 20 * 1024 * 1024;
+
+#[derive(Debug)]
+pub enum Error {
+	Io(io::Error),
+	Rejected(String),
+}
+
+impl fmt::Display for Error {
+	fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+		match self {
+			Error::Io(error) => write!(formatter, "{error}"),
+			Error::Rejected(message) => write!(formatter, "{message}"),
+		}
+	}
+}
+
+impl From<io::Error> for Error {
+	fn from(error: io::Error) -> Self {
+		Error::Io(error)
+	}
+}
+
+pub type Fields = Vec<(String, String)>;
+
+pub fn getField<'a>(fields: &'a Fields, name: &str) -> Option<&'a str> {
+	fields
+		.iter()
+		.find(|(key, _)| key == name)
+		.map(|(_, value)| value.as_str())
+}
+
+pub fn quote(text: &str) -> String {
+	format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+pub struct Client {
+	reader: BufReader<TcpStream>,
+}
+
+impl Client {
+	fn connect(port: u16) -> Result<Self, Error> {
+		let stream = TcpStream::connect(("127.0.0.1", port))?;
+		stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+		stream.set_nodelay(true)?;
+		let mut client = Client {
+			reader: BufReader::new(stream),
+		};
+		let greeting = client.readLine()?;
+		if !greeting.starts_with("OK MPD") {
+			return Err(Error::Rejected(format!("unexpected greeting: {greeting}")));
+		}
+		client.run(&["binarylimit", CHUNK_SIZE])?;
+		Ok(client)
+	}
+
+	fn readLine(&mut self) -> Result<String, Error> {
+		let mut line = String::new();
+		if self.reader.read_line(&mut line)? == 0 {
+			return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+		}
+		Ok(line.trim_end_matches('\n').to_string())
+	}
+
+	fn exchange(&mut self, arguments: &[&str]) -> Result<(Fields, Vec<u8>), Error> {
+		let mut line = arguments[0].to_string();
+		for argument in &arguments[1..] {
+			line.push(' ');
+			line.push_str(&quote(&argument.replace('\n', " ")));
+		}
+		line.push('\n');
+		self.reader.get_mut().write_all(line.as_bytes())?;
+
+		let mut fields = Fields::new();
+		let mut data = Vec::new();
+		loop {
+			let line = self.readLine()?;
+			if line == "OK" {
+				return Ok((fields, data));
+			}
+			if line.starts_with("ACK ") {
+				return Err(Error::Rejected(line));
+			}
+			let Some((key, value)) = line.split_once(": ") else {
+				continue;
+			};
+			if key == "binary" {
+				let size = value
+					.parse()
+					.map_err(|_| Error::Rejected(format!("bad binary size: {value}")))?;
+				if size > MAX_COVER_SIZE {
+					return Err(io::Error::from(io::ErrorKind::InvalidData).into());
+				}
+				data.resize(size, 0);
+				self.reader.read_exact(&mut data)?;
+				self.reader.read_exact(&mut [0])?;
+			}
+			fields.push((key.to_string(), value.to_string()));
+		}
+	}
+
+	pub fn run(&mut self, arguments: &[&str]) -> Result<Fields, Error> {
+		self.exchange(arguments).map(|(fields, _)| fields)
+	}
+
+	pub fn readCover(&mut self, file: &str) -> Result<Vec<u8>, Error> {
+		let mut cover = Vec::new();
+		loop {
+			let (fields, chunk) = self.exchange(&["readpicture", file, &cover.len().to_string()])?;
+			let size = getField(&fields, "size")
+				.and_then(|size| size.parse().ok())
+				.unwrap_or(0);
+			cover.extend(&chunk);
+			if chunk.is_empty() || cover.len() >= size || cover.len() > MAX_COVER_SIZE {
+				return Ok(cover);
+			}
+		}
+	}
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Output {
+	#[cfg_attr(target_os = "macos", allow(dead_code))]
+	Alsa(String),
+	#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+	Mac,
+	Silent,
+}
+
+pub struct Server {
+	child: Child,
+	pub client: Client,
+}
+
+impl Server {
+	pub fn start(data_dir: &Path, port: u16, output: &Output) -> Result<Self, Error> {
+		if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+			return Err(Error::Rejected(format!(
+				"port {port} is already in use, stop the other MPD first"
+			)));
+		}
+		let config_path = data_dir.join("mpd.conf");
+		fs::write(&config_path, buildConfig(data_dir, port, output))?;
+		let mut child = Command::new("mpd")
+			.args(["--no-daemon", "--stderr"])
+			.arg(&config_path)
+			.stdin(Stdio::null())
+			.spawn()
+			.map_err(|error| Error::Rejected(format!("could not start mpd: {error}")))?;
+		let deadline = Instant::now() + Duration::from_secs(10);
+		loop {
+			match Client::connect(port) {
+				Ok(client) => return Ok(Server { child, client }),
+				Err(error) => {
+					if let Some(status) = child.try_wait()? {
+						return Err(Error::Rejected(format!("mpd stopped: {status}")));
+					}
+					if Instant::now() > deadline {
+						child.kill()?;
+						child.wait()?;
+						return Err(error);
+					}
+					thread::sleep(Duration::from_millis(50));
+				}
+			}
+		}
+	}
+
+	// The kill command lets MPD save the queue, which SIGKILL does not
+	pub fn stop(mut self) {
+		let _ = self.client.run(&["kill"]);
+		for _ in 0..60 {
+			if !matches!(self.child.try_wait(), Ok(None)) {
+				return;
+			}
+			thread::sleep(Duration::from_millis(50));
+		}
+		let _ = self.child.kill();
+		let _ = self.child.wait();
+	}
+}
+
+pub fn musicDir(data_dir: &Path) -> PathBuf {
+	data_dir.join("music")
+}
+
+pub fn stateFile(data_dir: &Path) -> PathBuf {
+	data_dir.join("mpd.state")
+}
+
+fn buildConfig(data_dir: &Path, port: u16, output: &Output) -> String {
+	let path = |path: PathBuf| quote(&path.to_string_lossy());
+	let output_lines = match output {
+		Output::Alsa(card) => {
+			let device = quote(&format!("hw:{card}"));
+			format!("\ttype \"alsa\"\n\tdevice {device}\n\tauto_resample \"no\"\n")
+		}
+		Output::Mac => "\ttype \"osx\"\n".to_string(),
+		Output::Silent => "\ttype \"null\"\n".to_string(),
+	};
+	format!(
+		"music_directory {}\ndb_file {}\nstate_file {}\nbind_to_address \"127.0.0.1\"\nport \"{port}\"\nrestore_paused \"yes\"\nauto_update \"no\"\nzeroconf_enabled \"no\"\nreplaygain \"off\"\naudio_output {{\n\tname \"hi-pi\"\n\tmixer_type \"none\"\n{output_lines}}}\n",
+		path(musicDir(data_dir)),
+		path(data_dir.join("mpd.db")),
+		path(stateFile(data_dir)),
+	)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn quotesSpecialCharacters() {
+		assert_eq!(quote(r#"a "b" \c"#), r#""a \"b\" \\c""#);
+	}
+
+	#[test]
+	fn neverUsesVolumeControl() {
+		let text = buildConfig(Path::new("/data"), 6600, &Output::Alsa("PS100".into()));
+		assert!(text.contains("device \"hw:PS100\""));
+		assert!(text.contains("mixer_type \"none\""));
+		assert!(text.contains("replaygain \"off\""));
+	}
+}

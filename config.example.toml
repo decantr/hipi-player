@@ -1,0 +1,10 @@
+# 0, 90, 180 or 270. The Touch Display 2 is portrait, so landscape needs 90 or 270
+rotation = 0
+data_dir = "/var/lib/hi-pi"
+
+# First connected DAC wins, then any other USB DAC. Names are from /proc/asound/cards
+dacs = ["Audio", "PS100"]
+
+[[sources]]
+name = "USB"
+path = "/mnt/music"

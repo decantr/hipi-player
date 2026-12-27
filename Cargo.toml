@@ -1,0 +1,24 @@
+[package]
+name = "hi-pi"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+resolver = "3"
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+serde = { version = "1", features = ["derive"] }
+slint = { version = "1.19.1", default-features = false, features = ["std", "compat-1-18", "renderer-femtovg", "renderer-software"] }
+toml = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+slint = { version = "1.19.1", default-features = false, features = ["backend-winit"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+slint = { version = "1.19.1", default-features = false, features = ["backend-linuxkms", "backend-linuxkms-libinput"] }
+
+[build-dependencies]
+slint-build = "1.19.1"
+
+[lints.rust]
+non_snake_case = "allow"

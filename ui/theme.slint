@@ -1,0 +1,105 @@
+export global Theme {
+	out property <color> background: #121216;
+	out property <color> surface: #222229;
+	out property <color> pressed: #3a3a46;
+	out property <color> accent: #f0a640;
+	out property <color> text: #f5f5f5;
+	out property <color> muted: #a9a9b2;
+}
+
+export component IconButton {
+	in property <image> icon;
+	in property <length> icon-size: 28px;
+	in property <bool> is-primary;
+	callback clicked;
+
+	width: 72px;
+	height: 72px;
+
+	Rectangle {
+		border-radius: self.height / 2;
+		background: touch.pressed ? Theme.pressed : root.is-primary ? Theme.accent : transparent;
+	}
+
+	Image {
+		width: root.icon-size;
+		height: root.icon-size;
+		source: root.icon;
+		colorize: root.is-primary && !touch.pressed ? Theme.background : Theme.text;
+	}
+
+	touch := TouchArea {
+		clicked => { root.clicked(); }
+	}
+}
+
+export component Tile {
+	in property <string> title;
+	in property <string> detail;
+	in property <bool> is-active;
+	callback clicked;
+
+	height: 64px;
+
+	Rectangle {
+		border-radius: 10px;
+		background: touch.pressed ? Theme.pressed : Theme.surface;
+		border-width: root.is-active ? 2px : 0px;
+		border-color: Theme.accent;
+	}
+
+	HorizontalLayout {
+		padding-left: 16px;
+		padding-right: 16px;
+		spacing: 10px;
+
+		Text {
+			text: root.title;
+			color: Theme.text;
+			font-size: 19px;
+			font-weight: 600;
+			vertical-alignment: center;
+			overflow: elide;
+			horizontal-stretch: 1;
+		}
+
+		Text {
+			text: root.detail;
+			color: Theme.muted;
+			font-size: 15px;
+			vertical-alignment: center;
+		}
+	}
+
+	touch := TouchArea {
+		clicked => { root.clicked(); }
+	}
+}
+
+export component Header {
+	in property <string> title;
+	in property <image> icon;
+	callback clicked;
+
+	height: 64px;
+
+	IconButton {
+		x: 0;
+		y: -4px;
+		icon-size: 24px;
+		icon: root.icon;
+		clicked => { root.clicked(); }
+	}
+
+	Text {
+		x: 72px;
+		width: root.width - 88px;
+		height: 100%;
+		text: root.title;
+		color: Theme.text;
+		font-size: 22px;
+		font-weight: 700;
+		vertical-alignment: center;
+		overflow: elide;
+	}
+}

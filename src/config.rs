@@ -1,0 +1,80 @@
+use serde::Deserialize;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+	#[serde(default)]
+	pub rotation: u16,
+	#[serde(default = "defaultDataDir")]
+	pub data_dir: PathBuf,
+	#[serde(default)]
+	pub dacs: Vec<String>,
+	pub sources: Vec<Source>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Source {
+	pub name: String,
+	pub path: PathBuf,
+}
+
+fn defaultDataDir() -> PathBuf {
+	PathBuf::from("/var/lib/hi-pi")
+}
+
+pub fn loadConfig(path: &Path) -> Result<Config, String> {
+	let text = fs::read_to_string(path).map_err(|error| format!("could not read {}: {error}", path.display()))?;
+	let mut config = parseConfig(&text)?;
+	fs::create_dir_all(&config.data_dir)
+		.map_err(|error| format!("could not create {}: {error}", config.data_dir.display()))?;
+	config.data_dir = absolute(&config.data_dir)?;
+	for source in &mut config.sources {
+		source.path = absolute(&source.path)?;
+	}
+	Ok(config)
+}
+
+fn absolute(path: &Path) -> Result<PathBuf, String> {
+	std::path::absolute(path).map_err(|error| format!("bad path {}: {error}", path.display()))
+}
+
+fn parseConfig(text: &str) -> Result<Config, String> {
+	let config: Config = toml::from_str(text).map_err(|error| error.to_string())?;
+	if ![0, 90, 180, 270].contains(&config.rotation) {
+		return Err(format!("rotation must be 0, 90, 180 or 270, not {}", config.rotation));
+	}
+	for (index, source) in config.sources.iter().enumerate() {
+		if source.name.is_empty() || source.name.starts_with('.') || source.name.contains('/') {
+			return Err(format!("bad source name \"{}\"", source.name));
+		}
+		if config.sources[..index].iter().any(|other| other.name == source.name) {
+			return Err(format!("source name \"{}\" is used twice", source.name));
+		}
+	}
+	Ok(config)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn readsExampleConfig() {
+		let config = parseConfig(include_str!("../config.example.toml")).unwrap();
+		assert_eq!(config.dacs, ["Audio", "PS100"]);
+		assert_eq!(config.sources[0].path, Path::new("/mnt/music"));
+	}
+
+	#[test]
+	fn rejectsBadValues() {
+		let source = |name: &str| format!("[[sources]]\nname = \"{name}\"\npath = \"/a\"\n");
+		assert!(parseConfig(&format!("rotation = 45\n{}", source("USB"))).is_err());
+		assert!(parseConfig(&source("a/b")).is_err());
+		assert!(parseConfig(&source("..")).is_err());
+		assert!(parseConfig(&(source("USB") + &source("USB"))).is_err());
+		assert!(parseConfig(&format!("typo = 1\n{}", source("USB"))).is_err());
+	}
+}
