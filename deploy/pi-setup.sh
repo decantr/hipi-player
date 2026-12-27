@@ -89,6 +89,17 @@ reduceCardWrites() {
 		[Main]
 		Mechanism=zram
 	EOF
+	mkdir -p /etc/systemd/system/tailscaled.service.d /etc/systemd/timesyncd.conf.d
+	addFile /etc/systemd/system/tailscaled.service.d/hi-pi.conf <<-'EOF'
+		[Service]
+		Environment=TS_LOGS_DIR=/run/tailscale
+	EOF
+	addFile /etc/systemd/timesyncd.conf.d/hi-pi.conf <<-'EOF'
+		[Time]
+		SaveIntervalSec=1h
+	EOF
+	systemctl daemon-reload
+	systemctl restart tailscaled systemd-timesyncd
 	for timer in apt-daily.timer apt-daily-upgrade.timer man-db.timer; do
 		record "mask $timer"
 		systemctl mask --now "$timer"
