@@ -1,14 +1,17 @@
 use crate::config::Config;
-use crate::dac::{chooseCard, listCards, Card};
+use crate::dac::{chooseCard, listCards, setLevel, Card, DEFAULT_LEVEL};
 use crate::mpd::{getField, musicDir, quote, stateFile, Error, Fields, Output, Server};
 use crate::sources::{linkSources, listAvailable};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_millis(500);
 const TICKS_PER_CHECK: u32 = 4;
+// Plugging in a USB device can make the Pi drop the music drive for a few seconds
+const DROPOUT_LIMIT: Duration = Duration::from_secs(8);
+const MAX_RESUME_TRIES: u32 = 10;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Selection {
@@ -78,6 +81,9 @@ pub struct Worker<P: Fn(Update)> {
 	playing: Playing,
 	notice: String,
 	is_updating: bool,
+	lost_since: Option<Instant>,
+	resume_point: Option<(String, u32)>,
+	resume_tries: u32,
 }
 
 impl<P: Fn(Update)> Worker<P> {
@@ -100,6 +106,9 @@ impl<P: Fn(Update)> Worker<P> {
 			playing: Playing::default(),
 			notice: String::new(),
 			is_updating: false,
+			lost_since: None,
+			resume_point: None,
+			resume_tries: 0,
 		}
 	}
 
@@ -170,8 +179,9 @@ impl<P: Fn(Update)> Worker<P> {
 
 	fn checkHardware(&mut self) {
 		let available = listAvailable(&self.config.sources);
-		if available != self.available || self.server.is_none() {
-			let has_lost_source = self.available.iter().any(|name| !available.contains(name));
+		let has_lost_source = self.available.iter().any(|name| !available.contains(name));
+		let is_dropout = has_lost_source && self.lost_since.get_or_insert_with(Instant::now).elapsed() < DROPOUT_LIMIT;
+		if !is_dropout && (available != self.available || self.server.is_none()) {
 			if let Err(error) = linkSources(&musicDir(&self.config.data_dir), &self.config.sources, &available) {
 				eprintln!("!! could not link the sources: {error}");
 				return;
@@ -180,10 +190,14 @@ impl<P: Fn(Update)> Worker<P> {
 			let mut result = Ok(());
 			if has_lost_source {
 				self.selection = None;
+				self.resume_point = None;
 				result = self.send(&["clear"]).map(|_| ());
 			}
 			let result = result.and_then(|_| self.startUpdate());
 			self.report(result);
+		}
+		if !is_dropout {
+			self.lost_since = None;
 		}
 
 		let cards = listCards(&self.asound);
@@ -207,11 +221,19 @@ impl<P: Fn(Update)> Worker<P> {
 		}
 		self.current = card;
 		self.stopServer();
+		self.setVolume();
 		if resume {
 			let result = self.send(&["pause", "0"]).map(|_| ());
 			self.report(result);
 		}
 		self.publishDacs();
+	}
+
+	fn setVolume(&self) {
+		if let Some(Output::Alsa(id)) = self.current.as_ref().map(self.outputFor) {
+			let level = self.config.levels.get(&id).map_or(DEFAULT_LEVEL, String::as_str);
+			setLevel(&id, level);
+		}
 	}
 
 	fn publishDacs(&self) {
@@ -257,6 +279,8 @@ impl<P: Fn(Update)> Worker<P> {
 		if self.current.is_none() {
 			return Ok(());
 		}
+		self.setVolume();
+		self.resume_point = None;
 		self.send(&["clear"])?;
 		match &selection {
 			Selection::All => self.send(&["add", "/"])?,
@@ -289,12 +313,41 @@ impl<P: Fn(Update)> Worker<P> {
 		if has_new_song {
 			self.loadCover()?;
 		}
+		if self.lost_since.is_none() {
+			self.resumeAfterDropout(getField(&status, "state"))?;
+		}
+		Ok(())
+	}
+
+	// The queue repeats, so MPD only stops by itself when it cannot read the songs
+	fn resumeAfterDropout(&mut self, state: Option<&str>) -> Result<(), Error> {
+		if state == Some("play") {
+			if self.playing.elapsed > 0 {
+				self.resume_point = Some((self.playing.file.clone(), self.playing.elapsed));
+				self.resume_tries = 0;
+			}
+			return Ok(());
+		}
+		let Some((file, elapsed)) = self.resume_point.take() else {
+			return Ok(());
+		};
+		if state != Some("stop") || self.resume_tries >= MAX_RESUME_TRIES {
+			return Ok(());
+		}
+		self.resume_tries += 1;
+		let song = self.send(&["playlistfind", &format!("(file == {})", quote(&file))])?;
+		if let Some(position) = getField(&song, "Pos") {
+			self.send(&["seek", position, &elapsed.to_string()])?;
+			self.resume_point = Some((file, elapsed));
+		}
 		Ok(())
 	}
 
 	fn updateNotice(&mut self, status: &Fields) {
 		let notice = if self.current.is_none() {
 			"No DAC is connected".to_string()
+		} else if self.lost_since.is_some() {
+			"The music drive is disconnected".to_string()
 		} else if self.available.is_empty() {
 			let names: Vec<_> = self.config.sources.iter().map(|source| source.name.as_str()).collect();
 			format!("No music found. Connect: {}", names.join(", "))
@@ -395,10 +448,13 @@ fn readPlaying(status: &Fields, song: &Fields, selection: Option<&Selection>) ->
 mod tests {
 	use super::*;
 	use crate::config::Source;
+	use std::io::{Read, Write};
+	use std::net::TcpStream;
 	use std::process::Command;
 	use std::sync::mpsc::{channel, Sender};
 	use std::thread;
-	use std::time::Instant;
+
+	const TEST_PORT: u16 = 16600;
 
 	fn fields(pairs: &[(&str, &str)]) -> Fields {
 		pairs
@@ -456,6 +512,12 @@ mod tests {
 			}
 		}
 
+		fn stopMpd(&self) {
+			let mut stream = TcpStream::connect(("127.0.0.1", TEST_PORT)).unwrap();
+			stream.write_all(b"stop\nclose\n").unwrap();
+			stream.read_to_end(&mut Vec::new()).unwrap();
+		}
+
 		fn setCards(&self, ids: &[&str]) {
 			let lines: String = ids
 				.iter()
@@ -477,6 +539,7 @@ mod tests {
 			rotation: 0,
 			data_dir: folder.clone(),
 			dacs: Vec::new(),
+			levels: Default::default(),
 			sources: Vec::new(),
 		};
 		let busy_port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -518,6 +581,7 @@ mod tests {
 			rotation: 0,
 			data_dir: folder.join("data"),
 			dacs: vec!["Audio".into()],
+			levels: Default::default(),
 			sources: vec![Source {
 				name: "USB".into(),
 				path: folder.join("usb"),
@@ -534,7 +598,7 @@ mod tests {
 		let worker = Worker::new(
 			config,
 			folder.join("asound"),
-			16600,
+			TEST_PORT,
 			|_| Output::Silent,
 			move |update| {
 				let _ = publish.send(update);
@@ -591,6 +655,19 @@ mod tests {
 		harness.waitForSong("pause", |playing| !playing.is_playing);
 		harness.requests.send(Request::TogglePlay).unwrap();
 		harness.waitForSong("resume", |playing| playing.is_playing);
+
+		harness.waitForSong("some progress", |playing| playing.elapsed >= 2);
+		fs::rename(folder.join("usb"), folder.join("unplugged")).unwrap();
+		harness.waitFor(
+			"dropout notice",
+			|update| matches!(update, Update::Notice(notice) if notice.contains("disconnected")),
+		);
+		harness.stopMpd();
+		harness.waitForSong("the dropout", |playing| !playing.is_playing);
+		fs::rename(folder.join("unplugged"), folder.join("usb")).unwrap();
+		harness.waitForSong("music after the dropout", |playing| {
+			playing.is_playing && playing.file == first.file && playing.elapsed >= 2
+		});
 
 		harness.requests.send(Request::PickDac("PS100".into())).unwrap();
 		harness.waitFor(

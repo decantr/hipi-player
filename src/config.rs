@@ -1,4 +1,5 @@
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -11,6 +12,8 @@ pub struct Config {
 	pub data_dir: PathBuf,
 	#[serde(default)]
 	pub dacs: Vec<String>,
+	#[serde(default)]
+	pub levels: BTreeMap<String, String>,
 	pub sources: Vec<Source>,
 }
 
@@ -46,6 +49,13 @@ fn parseConfig(text: &str) -> Result<Config, String> {
 	if ![0, 90, 180, 270].contains(&config.rotation) {
 		return Err(format!("rotation must be 0, 90, 180 or 270, not {}", config.rotation));
 	}
+	for (id, level) in &config.levels {
+		if !isLevel(level) {
+			return Err(format!(
+				"level for {id} must be like \"100%\" or \"0dB\", not \"{level}\""
+			));
+		}
+	}
 	for (index, source) in config.sources.iter().enumerate() {
 		if source.name.is_empty() || source.name.starts_with('.') || source.name.contains('/') {
 			return Err(format!("bad source name \"{}\"", source.name));
@@ -57,6 +67,13 @@ fn parseConfig(text: &str) -> Result<Config, String> {
 	Ok(config)
 }
 
+fn isLevel(level: &str) -> bool {
+	level
+		.strip_suffix('%')
+		.or_else(|| level.strip_suffix("dB"))
+		.is_some_and(|number| !number.is_empty() && number.chars().all(|digit| digit.is_ascii_digit()))
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -65,6 +82,7 @@ mod tests {
 	fn readsExampleConfig() {
 		let config = parseConfig(include_str!("../config.example.toml")).unwrap();
 		assert_eq!(config.dacs, ["Audio", "PS100"]);
+		assert_eq!(config.levels["PS100"], "100%");
 		assert_eq!(config.sources[0].path, Path::new("/mnt/music"));
 	}
 
@@ -75,6 +93,10 @@ mod tests {
 		assert!(parseConfig(&source("a/b")).is_err());
 		assert!(parseConfig(&source("..")).is_err());
 		assert!(parseConfig(&(source("USB") + &source("USB"))).is_err());
+		for level in ["100", "%", "-3dB", "loud"] {
+			let text = format!("levels = {{ PS100 = \"{level}\" }}\n{}", source("USB"));
+			assert!(parseConfig(&text).is_err(), "{level}");
+		}
 		assert!(parseConfig(&format!("typo = 1\n{}", source("USB"))).is_err());
 	}
 }

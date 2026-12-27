@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Card {
@@ -31,6 +32,35 @@ pub fn chooseCard<'a>(cards: &'a [Card], picked: Option<&str>, preferred: &[Stri
 		.chain(preferred.iter().map(String::as_str))
 		.find_map(|id| cards.iter().find(|card| card.id == id))
 		.or_else(|| cards.iter().find(|card| card.is_usb))
+}
+
+// 0 dB, not 100%: some DACs report a range that goes above 0 dB and would add gain
+pub const DEFAULT_LEVEL: &str = "0dB";
+
+pub fn setLevel(id: &str, level: &str) {
+	let controls = match Command::new("amixer").args(["-c", id, "scontrols"]).output() {
+		Ok(output) => readControls(&String::from_utf8_lossy(&output.stdout)),
+		Err(error) => {
+			eprintln!("!! could not run amixer: {error}");
+			return;
+		}
+	};
+	for control in controls {
+		let result = Command::new("amixer")
+			.args(["-q", "-c", id, "sset", &control, "playback", level, "unmute"])
+			.status();
+		if !result.is_ok_and(|status| status.success()) {
+			eprintln!("!! could not set {control} on {id} to {level}");
+		}
+	}
+}
+
+fn readControls(text: &str) -> Vec<String> {
+	text.lines()
+		.filter_map(|line| line.strip_prefix("Simple mixer control "))
+		.filter(|control| !control.contains("Mic") && !control.contains("Capture"))
+		.map(str::to_string)
+		.collect()
 }
 
 #[cfg(test)]
@@ -67,6 +97,12 @@ mod tests {
 				is_usb: true
 			}
 		);
+	}
+
+	#[test]
+	fn skipsMicrophoneControls() {
+		let text = "Simple mixer control 'PCM',0\nSimple mixer control 'Mic',0\nSimple mixer control 'Capture',0\n";
+		assert_eq!(readControls(text), ["'PCM',0"]);
 	}
 
 	#[test]

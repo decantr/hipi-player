@@ -294,6 +294,12 @@ export component App inherits Window {
 	callback pick-dac(string);
 	callback rescan;
 
+	changed has-song => {
+		if (!root.has-song && root.page == Page.playing) {
+			root.page = Page.genres;
+		}
+	}
+
 	title: "hi-pi";
 	preferred-width: 640px;
 	preferred-height: 360px;
