@@ -95,9 +95,24 @@ reduceCardWrites() {
 	done
 }
 
+unlockBoot() {
+	mount -o remount,rw /boot/firmware || _error "could not unlock /boot/firmware"
+}
+
+lockBoot() {
+	# The Pi cannot start without these files, and a power cut can damage a writable FAT partition
+	if ! grep -qE '^[^#]+[[:space:]]/boot/firmware[[:space:]]+vfat[[:space:]]+([^[:space:]]+,)?ro[,[:space:]]' /etc/fstab; then
+		record "read-only /boot/firmware"
+		sed -i -E 's|^([^#]+[[:space:]]/boot/firmware[[:space:]]+vfat[[:space:]]+[^[:space:]]+)|\1,ro|' /etc/fstab
+	fi
+	sync
+	mount -o remount,ro /boot/firmware || _error "could not lock /boot/firmware"
+}
+
 setup() {
 	mkdir -p "$state_dir"
 	touch "$added_file"
+	unlockBoot
 	maskMpd
 	addTailscaleSource
 	installPackages
@@ -108,6 +123,7 @@ setup() {
 		record "linger $player_user"
 		loginctl enable-linger "$player_user"
 	fi
+	lockBoot
 	_info "setup done, now run: make pi-tailscale, then make player-deploy"
 }
 
