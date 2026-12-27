@@ -48,6 +48,14 @@ pub struct Playing {
 	pub duration: u32,
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Status {
+	pub clock: String,
+	pub dac: String,
+	pub sources: String,
+	pub has_network: bool,
+}
+
 pub enum Request {
 	Play(Selection),
 	TogglePlay,
@@ -66,6 +74,7 @@ pub enum Update {
 	Dacs { cards: Vec<Card>, current: Option<String> },
 	Switching(Option<String>),
 	Notice(String),
+	Status(Status),
 }
 
 pub struct Worker<P: Fn(Update)> {
@@ -83,6 +92,7 @@ pub struct Worker<P: Fn(Update)> {
 	selection: Option<Selection>,
 	playing: Playing,
 	notice: String,
+	status: Option<Status>,
 	is_updating: bool,
 	lost_since: Option<Instant>,
 	resume_point: Option<(String, u32)>,
@@ -109,6 +119,7 @@ impl<P: Fn(Update)> Worker<P> {
 			selection: None,
 			playing: Playing::default(),
 			notice: String::new(),
+			status: None,
 			is_updating: false,
 			lost_since: None,
 			resume_point: None,
@@ -123,6 +134,7 @@ impl<P: Fn(Update)> Worker<P> {
 		loop {
 			if tick % TICKS_PER_CHECK == 0 {
 				self.checkHardware();
+				self.publishStatus();
 			}
 			tick = tick.wrapping_add(1);
 			let result = self.refresh();
@@ -304,6 +316,19 @@ impl<P: Fn(Update)> Worker<P> {
 		});
 	}
 
+	fn publishStatus(&mut self) {
+		let status = Status {
+			clock: readClock(),
+			dac: self.current.as_ref().map(|card| card.name.clone()).unwrap_or_default(),
+			sources: self.available.join(", "),
+			has_network: hasNetwork(),
+		};
+		if self.status.as_ref() != Some(&status) {
+			self.status = Some(status.clone());
+			(self.publish)(Update::Status(status));
+		}
+	}
+
 	fn handle(&mut self, request: Request) -> Result<(), Error> {
 		match request {
 			Request::Play(selection) => self.play(selection)?,
@@ -451,6 +476,24 @@ impl<P: Fn(Update)> Worker<P> {
 	}
 }
 
+// The Pi has no clock battery, so the time is wrong after a power cut until the network sets it
+fn readClock() -> String {
+	if cfg!(target_os = "linux") && !Path::new("/run/systemd/timesync/synchronized").exists() {
+		return String::new();
+	}
+	chrono::Local::now().format("%H:%M").to_string()
+}
+
+fn hasNetwork() -> bool {
+	fs::read_to_string("/proc/net/route").map_or(true, |routes| hasDefaultRoute(&routes))
+}
+
+fn hasDefaultRoute(routes: &str) -> bool {
+	routes
+		.lines()
+		.any(|route| route.split_whitespace().nth(1) == Some("00000000"))
+}
+
 fn genreFilter(name: &str) -> String {
 	format!("(genre == {})", quote(name))
 }
@@ -547,6 +590,13 @@ mod tests {
 			.collect();
 		assert_eq!(titles, [("All music", 6), ("Jazz", 1), ("rock", 2), ("Unsorted", 3)]);
 		assert!(readGenres(&Fields::new(), 0).is_empty());
+	}
+
+	#[test]
+	fn findsDefaultRoute() {
+		let header = "Iface\tDestination\tGateway\n";
+		assert!(hasDefaultRoute(&format!("{header}eth0\t00000000\t0100000A\n")));
+		assert!(!hasDefaultRoute(&format!("{header}eth0\t0000000A\t00000000\n")));
 	}
 
 	struct Harness {

@@ -15,6 +15,45 @@ export struct DacItem {
 	is-current: bool,
 }
 
+component StatusText inherits Text {
+	color: Theme.muted;
+	font-size: 13px;
+	vertical-alignment: center;
+}
+
+component StatusBar inherits Rectangle {
+	in property <string> clock;
+	in property <string> dac-name;
+	in property <string> source-names;
+	in property <bool> has-network;
+
+	height: 24px;
+	background: Theme.surface;
+
+	HorizontalLayout {
+		padding-left: 16px;
+		padding-right: 16px;
+		spacing: 18px;
+
+		StatusText {
+			text: root.clock;
+			horizontal-stretch: 1;
+		}
+
+		StatusText {
+			text: root.dac-name;
+		}
+
+		StatusText {
+			text: root.source-names;
+		}
+
+		StatusText {
+			text: root.has-network ? "Online" : "No network";
+		}
+	}
+}
+
 component GenrePage {
 	in property <[GenreItem]> genres;
 	in property <bool> has-song;
@@ -229,9 +268,11 @@ component SettingsPage {
 	in property <[DacItem]> dacs;
 	in property <bool> is-switching;
 	in property <string> spinning-dac;
+	in property <bool> shows-status-bar;
 	callback back;
 	callback pick-dac(string);
 	callback rescan;
+	callback toggle-status-bar;
 
 	VerticalLayout {
 		Header {
@@ -279,6 +320,18 @@ component SettingsPage {
 					enabled: !root.is-switching;
 					clicked => { root.rescan(); root.back(); }
 				}
+
+				Text {
+					text: "Screen";
+					color: Theme.muted;
+					font-size: 15px;
+				}
+
+				Tile {
+					title: "Status bar";
+					detail: root.shows-status-bar ? "On" : "Off";
+					clicked => { root.toggle-status-bar(); }
+				}
 			}
 		}
 	}
@@ -300,6 +353,11 @@ export component App inherits Window {
 	in property <int> duration;
 	in property <image> cover;
 	in property <bool> has-cover;
+	in property <string> clock;
+	in property <string> dac-name;
+	in property <string> source-names;
+	in property <bool> has-network;
+	in-out property <bool> shows-status-bar: true;
 	in property <duration> sleep-after;
 	out property <bool> is-asleep;
 	in-out property <Page> page: Page.genres;
@@ -310,6 +368,7 @@ export component App inherits Window {
 	callback pick-dac(string);
 	callback rescan;
 	callback sleep-changed(bool);
+	callback status-bar-changed(bool);
 
 	idle-timer := Timer {
 		interval: root.sleep-after;
@@ -389,6 +448,13 @@ export component App inherits Window {
 				}
 			}
 
+			if root.shows-status-bar && root.notice == "": StatusBar {
+				clock: root.clock;
+				dac-name: root.dac-name;
+				source-names: root.source-names;
+				has-network: root.has-network;
+			}
+
 			Rectangle {
 				vertical-stretch: 1;
 
@@ -437,6 +503,11 @@ export component App inherits Window {
 						root.pick-dac(id);
 					}
 					rescan => { root.rescan(); }
+					shows-status-bar: root.shows-status-bar;
+					toggle-status-bar => {
+						root.shows-status-bar = !root.shows-status-bar;
+						root.status-bar-changed(root.shows-status-bar);
+					}
 				}
 			}
 		}

@@ -10,6 +10,7 @@ mod worker;
 use backlight::setBacklight;
 use dac::Card;
 use mpd::Output;
+use settings::{readSetting, saveSetting};
 use slint::{ComponentHandle, Image, ModelRc, VecModel};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
@@ -93,6 +94,14 @@ fn connectScreen(app: &App, config: &config::Config) {
 	setBacklight(Path::new(BACKLIGHTS), true);
 	app.set_sleep_after(i64::from(config.sleep_minutes) * 60_000);
 	app.on_sleep_changed(|is_asleep| setBacklight(Path::new(BACKLIGHTS), !is_asleep));
+
+	let data_dir = config.data_dir.clone();
+	app.set_shows_status_bar(readSetting(&data_dir, "status-bar").as_deref() != Some("off"));
+	app.on_status_bar_changed(move |is_shown| {
+		if let Err(error) = saveSetting(&data_dir, "status-bar", if is_shown { "on" } else { "off" }) {
+			eprintln!("!! could not save the status bar setting: {error}");
+		}
+	});
 }
 
 fn showUpdate(app: &App, update: Update, cover: Option<cover::Pixels>) {
@@ -124,6 +133,12 @@ fn showUpdate(app: &App, update: Update, cover: Option<cover::Pixels>) {
 		}
 		Update::Switching(id) => app.set_switching_to(id.unwrap_or_default().into()),
 		Update::Notice(notice) => app.set_notice(notice.into()),
+		Update::Status(status) => {
+			app.set_clock(status.clock.into());
+			app.set_dac_name(status.dac.into());
+			app.set_source_names(status.sources.into());
+			app.set_has_network(status.has_network);
+		}
 	}
 }
 

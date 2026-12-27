@@ -44,6 +44,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 			is_current: false,
 		},
 	])));
+	app.set_clock("17:05".into());
+	app.set_dac_name("Fosi".into());
+	app.set_source_names("USB".into());
+	app.set_has_network(true);
 	app.set_has_song(true);
 	app.set_is_playing(true);
 	app.set_song_title("A Much Longer Title That Needs More Than One Line".into());
