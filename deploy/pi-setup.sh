@@ -130,10 +130,22 @@ reduceCardWrites() {
 	EOF
 	systemctl daemon-reload
 	systemctl restart tailscaled systemd-timesyncd
-	for timer in apt-daily.timer apt-daily-upgrade.timer man-db.timer; do
-		record "mask $timer"
-		systemctl mask --now "$timer"
+	maskUnits apt-daily.timer apt-daily-upgrade.timer man-db.timer dpkg-db-backup.timer logrotate.timer
+}
+
+maskUnits() {
+	for unit in "$@"; do
+		record "mask $unit"
+		systemctl mask --now "$unit"
 	done
+}
+
+disableUnused() {
+	# The imager's first boot tool otherwise rewrites its files at every start
+	addFile /etc/cloud/cloud-init.disabled </dev/null
+	maskUnits bluetooth.service e2scrub_all.timer e2scrub_reap.service rpi-eeprom-update.service
+	record "mask mpris-proxy.service"
+	systemctl --global mask mpris-proxy.service
 }
 
 unlockBoot() {
@@ -160,6 +172,7 @@ setup() {
 	addMusicMount
 	allowMusicSync
 	reduceCardWrites
+	disableUnused
 	if [ ! -e "/var/lib/systemd/linger/$player_user" ]; then
 		# Lets the player start at boot, before anyone logs in
 		record "linger $player_user"
