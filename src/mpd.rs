@@ -144,14 +144,14 @@ pub struct Server {
 }
 
 impl Server {
-	pub fn start(data_dir: &Path, port: u16, outputs: &[(String, Output)]) -> Result<Self, Error> {
+	pub fn start(data_dir: &Path, run_dir: &Path, port: u16, outputs: &[(String, Output)]) -> Result<Self, Error> {
 		if TcpStream::connect(("127.0.0.1", port)).is_ok() {
 			return Err(Error::Rejected(format!(
 				"port {port} is already in use, stop the other MPD first"
 			)));
 		}
-		let config_path = data_dir.join("mpd.conf");
-		fs::write(&config_path, buildConfig(data_dir, port, outputs))?;
+		let config_path = run_dir.join("mpd.conf");
+		fs::write(&config_path, buildConfig(data_dir, run_dir, port, outputs))?;
 		let mut child = Command::new("mpd")
 			.args(["--no-daemon", "--stderr"])
 			.arg(&config_path)
@@ -220,17 +220,17 @@ pub fn musicDir(data_dir: &Path) -> PathBuf {
 	data_dir.join("music")
 }
 
-pub fn stateFile(data_dir: &Path) -> PathBuf {
-	data_dir.join("mpd.state")
+pub fn stateFile(run_dir: &Path) -> PathBuf {
+	run_dir.join("mpd.state")
 }
 
-fn buildConfig(data_dir: &Path, port: u16, outputs: &[(String, Output)]) -> String {
+fn buildConfig(data_dir: &Path, run_dir: &Path, port: u16, outputs: &[(String, Output)]) -> String {
 	let path = |path: PathBuf| quote(&path.to_string_lossy());
 	let mut text = format!(
 		"music_directory {}\ndb_file {}\nstate_file {}\nbind_to_address \"127.0.0.1\"\nport \"{port}\"\nrestore_paused \"yes\"\nauto_update \"no\"\nzeroconf_enabled \"no\"\nreplaygain \"off\"\n",
 		path(musicDir(data_dir)),
 		path(data_dir.join("mpd.db")),
-		path(stateFile(data_dir)),
+		path(stateFile(run_dir)),
 	);
 	let silent = [("silent".to_string(), Output::Silent)];
 	for (name, output) in if outputs.is_empty() { &silent } else { outputs } {
@@ -267,6 +267,7 @@ mod tests {
 	fn neverUsesVolumeControl() {
 		let text = buildConfig(
 			Path::new("/data"),
+			Path::new("/run/hi-pi"),
 			6600,
 			&[("PS100".into(), Output::Alsa("PS100".into()))],
 		);

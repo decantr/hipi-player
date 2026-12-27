@@ -1,6 +1,7 @@
 use crate::config::{Config, Dac};
 use crate::dac::{chooseCard, listCards, setLevel, Card, DEFAULT_LEVEL};
 use crate::mpd::{getField, musicDir, quote, stateFile, Error, Fields, Output, Server};
+use crate::settings::{readSetting, saveSetting};
 use crate::sources::{linkSources, listAvailable};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -69,6 +70,7 @@ pub enum Update {
 
 pub struct Worker<P: Fn(Update)> {
 	config: Config,
+	run_dir: PathBuf,
 	asound: PathBuf,
 	port: u16,
 	outputFor: fn(&Card) -> Output,
@@ -89,11 +91,12 @@ pub struct Worker<P: Fn(Update)> {
 
 impl<P: Fn(Update)> Worker<P> {
 	pub fn new(config: Config, asound: PathBuf, port: u16, outputFor: fn(&Card) -> Output, publish: P) -> Self {
-		let picked = fs::read_to_string(pickedFile(&config.data_dir))
-			.ok()
-			.map(|id| id.trim().to_string());
+		let picked = readSetting(&config.data_dir, "dac");
+		// systemd gives a folder in memory, so playing music never writes to the SD card
+		let run_dir = std::env::var_os("RUNTIME_DIRECTORY").map_or(config.data_dir.clone(), PathBuf::from);
 		Worker {
 			config,
+			run_dir,
 			asound,
 			port,
 			outputFor,
@@ -115,7 +118,7 @@ impl<P: Fn(Update)> Worker<P> {
 
 	pub fn run(mut self, requests: Receiver<Request>) {
 		// The player must start silent, so the queue from before a power cut is dropped
-		let _ = fs::remove_file(stateFile(&self.config.data_dir));
+		let _ = fs::remove_file(stateFile(&self.run_dir));
 		let mut tick = 0;
 		loop {
 			if tick % TICKS_PER_CHECK == 0 {
@@ -164,7 +167,7 @@ impl<P: Fn(Update)> Worker<P> {
 				.iter()
 				.map(|card| (card.id.clone(), (self.outputFor)(card)))
 				.collect();
-			let mut server = Server::start(&self.config.data_dir, self.port, &outputs)?;
+			let mut server = Server::start(&self.config.data_dir, &self.run_dir, self.port, &outputs)?;
 			if let Some(card) = &self.current {
 				server.useOutput(&card.id)?;
 			}
@@ -317,7 +320,7 @@ impl<P: Fn(Update)> Worker<P> {
 				self.send(&["previous"])?;
 			}
 			Request::PickDac(id) => {
-				if let Err(error) = fs::write(pickedFile(&self.config.data_dir), &id) {
+				if let Err(error) = saveSetting(&self.config.data_dir, "dac", &id) {
 					eprintln!("!! could not save the DAC: {error}");
 				}
 				let card = self.cards.iter().find(|card| card.id == id).cloned();
@@ -446,10 +449,6 @@ impl<P: Fn(Update)> Worker<P> {
 		(self.publish)(Update::Cover(cover));
 		Ok(())
 	}
-}
-
-fn pickedFile(data_dir: &Path) -> PathBuf {
-	data_dir.join("dac")
 }
 
 fn genreFilter(name: &str) -> String {
@@ -665,6 +664,8 @@ mod tests {
 			updates,
 		};
 		harness.setCards(&["PS100", "Audio"]);
+		fs::write(folder.join("data/mpd.db"), "info_begin\nformat: 2\nmpd_ver").unwrap();
+		fs::write(folder.join("data/dac"), "").unwrap();
 		let worker = Worker::new(
 			config,
 			folder.join("asound"),

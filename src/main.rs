@@ -2,6 +2,7 @@ mod config;
 mod cover;
 mod dac;
 mod mpd;
+mod settings;
 mod sources;
 mod worker;
 

@@ -82,6 +82,19 @@ addMusicMount() {
 	udevadm trigger --subsystem-match=block
 }
 
+reduceCardWrites() {
+	# A power cut during a write can damage the SD card, so swap stays in memory
+	mkdir -p /etc/rpi/swap.conf.d
+	addFile /etc/rpi/swap.conf.d/90-hi-pi.conf <<-'EOF'
+		[Main]
+		Mechanism=zram
+	EOF
+	for timer in apt-daily.timer apt-daily-upgrade.timer man-db.timer; do
+		record "mask $timer"
+		systemctl mask --now "$timer"
+	done
+}
+
 setup() {
 	mkdir -p "$state_dir"
 	touch "$added_file"
@@ -89,6 +102,7 @@ setup() {
 	addTailscaleSource
 	installPackages
 	addMusicMount
+	reduceCardWrites
 	if [ ! -e "/var/lib/systemd/linger/$player_user" ]; then
 		# Lets the player start at boot, before anyone logs in
 		record "linger $player_user"
