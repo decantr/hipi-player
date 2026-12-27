@@ -84,6 +84,10 @@ fn connectCallbacks(app: &App, requests: std::sync::mpsc::Sender<Request>) {
 		};
 		let _ = play_requests.send(Request::Play(selection));
 	});
+	let song_requests = requests.clone();
+	app.on_play_song(move |id| {
+		let _ = song_requests.send(Request::PlaySong(id.into()));
+	});
 	app.on_pick_dac(move |id| {
 		let _ = requests.send(Request::PickDac(id.into()));
 	});
@@ -117,6 +121,15 @@ fn showUpdate(app: &App, update: Update, cover: Option<cover::Pixels>) {
 			app.set_is_playing(playing.is_playing);
 			app.set_elapsed(playing.elapsed as i32);
 			app.set_duration(playing.duration as i32);
+		}
+		Update::Upcoming(songs) => {
+			app.set_upcoming(ModelRc::new(VecModel::from_iter(songs.into_iter().map(|song| {
+				UpcomingItem {
+					id: song.id.into(),
+					title: song.title.into(),
+					artist: song.artist.into(),
+				}
+			}))));
 		}
 		Update::Cover(_) => {
 			app.set_has_cover(cover.is_some());
@@ -180,33 +193,92 @@ mod tests {
 		}
 	}
 
+	struct Screen {
+		app: App,
+		window: Rc<MinimalSoftwareWindow>,
+		now: Rc<Cell<Duration>>,
+	}
+
+	impl Screen {
+		fn new() -> Self {
+			let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+			let now = Rc::new(Cell::new(Duration::ZERO));
+			slint::platform::set_platform(Box::new(TestPlatform {
+				window: window.clone(),
+				now: now.clone(),
+			}))
+			.unwrap();
+			let app = App::new().unwrap();
+			app.show().unwrap();
+			window.set_size(slint::PhysicalSize::new(640, 360));
+			Screen { app, window, now }
+		}
+
+		fn wait(&self, time: Duration) {
+			update_timers_and_animations();
+			self.now.set(self.now.get() + time);
+			update_timers_and_animations();
+		}
+
+		fn drag(&self, x: f32, from: f32, to: f32) {
+			let button = PointerEventButton::Left;
+			let at = |y| slint::LogicalPosition::new(x, y);
+			self.window.dispatch_event(WindowEvent::PointerPressed {
+				position: at(from),
+				button,
+			});
+			for step in 1..=20 {
+				self.wait(Duration::from_millis(20));
+				let position = at(from + (to - from) * step as f32 / 20.0);
+				self.window.dispatch_event(WindowEvent::PointerMoved { position });
+			}
+			self.wait(Duration::from_millis(300));
+			self.window.dispatch_event(WindowEvent::PointerReleased {
+				position: at(to),
+				button,
+			});
+			self.window.dispatch_event(WindowEvent::PointerExited);
+			self.wait(Duration::from_secs(3));
+		}
+
+		fn tap(&self, x: f32, y: f32) {
+			self.drag(x, y, y);
+		}
+	}
+
+	#[test]
+	fn playsUpcomingSongsOnlyFromTheButton() {
+		let screen = Screen::new();
+		let app = &screen.app;
+		app.set_upcoming(ModelRc::new(VecModel::from_iter((0..30).map(|index| UpcomingItem {
+			id: index.to_string().into(),
+			title: "Song".into(),
+			artist: "Someone".into(),
+		}))));
+		let picked = Rc::new(std::cell::RefCell::new(String::new()));
+		let seen = picked.clone();
+		app.on_play_song(move |id| *seen.borrow_mut() = id.into());
+		app.set_page(Page::Playing);
+		screen.tap(570.0, 56.0);
+		assert!(app.get_page() == Page::Upcoming);
+
+		screen.tap(200.0, 120.0);
+		assert_eq!(*picked.borrow(), "", "a tap on the row should do nothing");
+		screen.drag(570.0, 268.0, 120.0);
+		assert_eq!(*picked.borrow(), "", "scrolling over a button should not press it");
+		screen.drag(570.0, 120.0, 300.0);
+		screen.tap(570.0, 120.0);
+		assert_eq!(*picked.borrow(), "0");
+		assert!(app.get_page() == Page::Playing);
+	}
+
 	#[test]
 	fn sleepsOnlyWhenIdleAndSilent() {
-		let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-		let now = Rc::new(Cell::new(Duration::ZERO));
-		slint::platform::set_platform(Box::new(TestPlatform {
-			window: window.clone(),
-			now: now.clone(),
-		}))
-		.unwrap();
-		let app = App::new().unwrap();
+		let screen = Screen::new();
+		let app = &screen.app;
 		app.set_sleep_after(600_000);
-		app.show().unwrap();
-		window.set_size(slint::PhysicalSize::new(640, 360));
-		let wait = |minutes: u64| {
-			update_timers_and_animations();
-			now.set(now.get() + Duration::from_secs(minutes * 60));
-			update_timers_and_animations();
-		};
-		let tap = |x: f32, y: f32| {
-			let position = slint::LogicalPosition::new(x, y);
-			let button = PointerEventButton::Left;
-			window.dispatch_event(WindowEvent::PointerPressed { position, button });
-			update_timers_and_animations();
-			window.dispatch_event(WindowEvent::PointerReleased { position, button });
-			window.dispatch_event(WindowEvent::PointerExited);
-			update_timers_and_animations();
-		};
+		let wait = |minutes: u64| screen.wait(Duration::from_secs(minutes * 60));
+		let tap = |x: f32, y: f32| screen.tap(x, y);
 
 		wait(9);
 		tap(400.0, 250.0);

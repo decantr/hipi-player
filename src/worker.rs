@@ -13,6 +13,7 @@ const TICKS_PER_CHECK: u32 = 4;
 // Plugging in a USB device can make the Pi drop the music drive for a few seconds
 const DROPOUT_LIMIT: Duration = Duration::from_secs(8);
 const MAX_RESUME_TRIES: u32 = 10;
+const UPCOMING_LIMIT: usize = 50;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Selection {
@@ -37,6 +38,13 @@ pub struct Genre {
 	pub song_count: u32,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct UpcomingSong {
+	pub id: String,
+	pub title: String,
+	pub artist: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Playing {
 	pub file: String,
@@ -59,6 +67,7 @@ pub struct Status {
 
 pub enum Request {
 	Play(Selection),
+	PlaySong(String),
 	TogglePlay,
 	Next,
 	Previous,
@@ -71,6 +80,7 @@ pub enum Request {
 pub enum Update {
 	Genres(Vec<Genre>),
 	Playing(Playing),
+	Upcoming(Vec<UpcomingSong>),
 	Cover(Vec<u8>),
 	Dacs { cards: Vec<Card>, current: Option<String> },
 	Switching(Option<String>),
@@ -93,6 +103,7 @@ pub struct Worker<P: Fn(Update)> {
 	available: Vec<String>,
 	selection: Option<Selection>,
 	playing: Playing,
+	queue_place: Option<(String, String)>,
 	notice: String,
 	status: Option<Status>,
 	is_updating: bool,
@@ -120,6 +131,7 @@ impl<P: Fn(Update)> Worker<P> {
 			available: Vec::new(),
 			selection: None,
 			playing: Playing::default(),
+			queue_place: None,
 			notice: String::new(),
 			status: None,
 			is_updating: false,
@@ -336,6 +348,9 @@ impl<P: Fn(Update)> Worker<P> {
 	fn handle(&mut self, request: Request) -> Result<(), Error> {
 		match request {
 			Request::Play(selection) => self.play(selection)?,
+			Request::PlaySong(id) if self.current.is_some() => {
+				self.send(&["playid", &id])?;
+			}
 			Request::TogglePlay if self.playing.is_playing => {
 				self.send(&["pause", "1"])?;
 			}
@@ -360,7 +375,7 @@ impl<P: Fn(Update)> Worker<P> {
 				(self.publish)(Update::Switching(None));
 			}
 			Request::Rescan => self.startUpdate()?,
-			Request::TogglePlay | Request::Next | Request::Previous | Request::Quit => {}
+			Request::PlaySong(_) | Request::TogglePlay | Request::Next | Request::Previous | Request::Quit => {}
 		}
 		Ok(())
 	}
@@ -408,6 +423,7 @@ impl<P: Fn(Update)> Worker<P> {
 		if has_new_song {
 			self.loadCover()?;
 		}
+		self.loadUpcoming(&status)?;
 		if self.lost_since.is_none() {
 			self.resumeAfterDropout(getField(&status, "state"))?;
 		}
@@ -466,6 +482,23 @@ impl<P: Fn(Update)> Worker<P> {
 			.and_then(|count| count.parse().ok())
 			.unwrap_or(0);
 		Ok(readGenres(&self.send(&["count", "group", "genre"])?, total))
+	}
+
+	fn loadUpcoming(&mut self, status: &Fields) -> Result<(), Error> {
+		let read = |name| getField(status, name).unwrap_or_default().to_string();
+		let queue_place = Some((read("playlist"), read("song")));
+		if queue_place == self.queue_place {
+			return Ok(());
+		}
+		let mut songs = Vec::new();
+		if let (Ok(position), Ok(length)) = (read("song").parse(), read("playlistlength").parse()) {
+			for (start, end) in findUpcoming(position, length) {
+				songs.extend(readSongs(&self.send(&["playlistinfo", &format!("{start}:{end}")])?));
+			}
+		}
+		self.queue_place = queue_place;
+		(self.publish)(Update::Upcoming(songs));
+		Ok(())
 	}
 
 	fn loadCover(&mut self) -> Result<(), Error> {
@@ -553,6 +586,34 @@ fn readGenres(fields: &Fields, total: u32) -> Vec<Genre> {
 	genres
 }
 
+// The queue repeats, so the songs at its start come after the last one
+fn findUpcoming(position: usize, length: usize) -> Vec<(usize, usize)> {
+	let next = position + 1;
+	let end = length.min(next + UPCOMING_LIMIT);
+	let wrapped = position.min(UPCOMING_LIMIT - end.saturating_sub(next));
+	[(next, end), (0, wrapped)]
+		.into_iter()
+		.filter(|(start, end)| start < end)
+		.collect()
+}
+
+fn readSongs(fields: &Fields) -> Vec<UpcomingSong> {
+	fields
+		.chunk_by(|_, (key, _)| key != "file")
+		.map(|song| UpcomingSong {
+			id: getField(song, "Id").unwrap_or_default().to_string(),
+			title: readTitle(song),
+			artist: getField(song, "Artist").unwrap_or_default().to_string(),
+		})
+		.collect()
+}
+
+fn readTitle(song: &[(String, String)]) -> String {
+	let file = Path::new(getField(song, "file").unwrap_or_default());
+	let file_name = file.file_stem().unwrap_or_default().to_string_lossy();
+	getField(song, "Title").unwrap_or(&file_name).to_string()
+}
+
 fn readPlaying(status: &Fields, song: &Fields, selection: Option<&Selection>) -> Playing {
 	let Some(file) = getField(song, "file") else {
 		return Playing::default();
@@ -562,10 +623,9 @@ fn readPlaying(status: &Fields, song: &Fields, selection: Option<&Selection>) ->
 			.and_then(|value| value.parse::<f64>().ok())
 			.unwrap_or(0.0) as u32
 	};
-	let file_name = Path::new(file).file_stem().unwrap_or_default().to_string_lossy();
 	Playing {
 		file: file.to_string(),
-		title: getField(song, "Title").unwrap_or(&file_name).to_string(),
+		title: readTitle(song),
 		artist: getField(song, "Artist").unwrap_or_default().to_string(),
 		genre: selection.map_or("", Selection::title).to_string(),
 		is_playing: getField(status, "state") == Some("play"),
@@ -610,6 +670,33 @@ mod tests {
 			.collect();
 		assert_eq!(titles, [("All Music", 6), ("Jazz", 1), ("rock", 2), ("Unsorted", 3)]);
 		assert!(readGenres(&Fields::new(), 0).is_empty());
+	}
+
+	#[test]
+	fn findsUpcomingAroundTheEndOfTheQueue() {
+		assert_eq!(findUpcoming(0, 7), [(1, 7)]);
+		assert_eq!(findUpcoming(4, 7), [(5, 7), (0, 4)]);
+		assert_eq!(findUpcoming(6, 7), [(0, 6)]);
+		assert_eq!(findUpcoming(0, 1), []);
+		assert_eq!(findUpcoming(10, 500), [(11, 61)]);
+		assert_eq!(findUpcoming(490, 500), [(491, 500), (0, 41)]);
+	}
+
+	#[test]
+	fn readsSongsWithoutTitles() {
+		let songs = readSongs(&fields(&[
+			("file", "USB/One.mp3"),
+			("Id", "4"),
+			("file", "USB/Two.mp3"),
+			("Title", "Second"),
+			("Artist", "Someone"),
+			("Id", "9"),
+		]));
+		let texts: Vec<_> = songs
+			.iter()
+			.map(|song| (song.id.as_str(), song.title.as_str(), song.artist.as_str()))
+			.collect();
+		assert_eq!(texts, [("4", "One", ""), ("9", "Second", "Someone")]);
 	}
 
 	#[test]
@@ -790,6 +877,22 @@ mod tests {
 				|update| matches!(update, Update::Cover(cover) if cover.starts_with(&[0xff, 0xd8])),
 			);
 		}
+
+		harness.requests.send(Request::Play(Selection::All)).unwrap();
+		let Update::Upcoming(songs) = harness.waitFor(
+			"upcoming songs",
+			|update| matches!(update, Update::Upcoming(songs) if songs.len() == 5),
+		) else {
+			unreachable!()
+		};
+		harness.requests.send(Request::PlaySong(songs[2].id.clone())).unwrap();
+		harness.waitForSong("the picked song", |playing| {
+			playing.title == songs[2].title && playing.is_playing
+		});
+		harness.waitFor(
+			"the songs after it",
+			|update| matches!(update, Update::Upcoming(after) if after[..2] == songs[3..]),
+		);
 
 		harness
 			.requests

@@ -33,7 +33,7 @@ impl From<io::Error> for Error {
 
 pub type Fields = Vec<(String, String)>;
 
-pub fn getField<'a>(fields: &'a Fields, name: &str) -> Option<&'a str> {
+pub fn getField<'a>(fields: &'a [(String, String)], name: &str) -> Option<&'a str> {
 	fields
 		.iter()
 		.find(|(key, _)| key == name)

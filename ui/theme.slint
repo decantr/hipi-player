@@ -165,10 +165,11 @@ export component TextButton {
 
 export component Header {
 	in property <string> title;
-	in property <bool> has-back;
-	in property <bool> has-settings;
+	in property <string> back-text;
+	in property <string> action-text;
+	in property <image> action-icon;
 	callback back;
-	callback open-settings;
+	callback action;
 
 	height: 64px;
 
@@ -177,11 +178,11 @@ export component Header {
 		padding-right: 16px;
 		spacing: 16px;
 
-		if root.has-back: VerticalLayout {
+		if root.back-text != "": VerticalLayout {
 			alignment: center;
 
 			TextButton {
-				text: "Back to All Music";
+				text: root.back-text;
 				icon: @image-url("icons/back.svg");
 				clicked => { root.back(); }
 			}
@@ -192,19 +193,19 @@ export component Header {
 			color: Theme.text;
 			font-size: 22px;
 			font-weight: 700;
-			horizontal-alignment: root.has-back ? right : left;
+			horizontal-alignment: root.back-text != "" ? right : left;
 			vertical-alignment: center;
 			overflow: elide;
 			horizontal-stretch: 1;
 		}
 
-		if root.has-settings: VerticalLayout {
+		if root.action-text != "": VerticalLayout {
 			alignment: center;
 
 			TextButton {
-				text: "Settings";
-				icon: @image-url("icons/settings.svg");
-				clicked => { root.open-settings(); }
+				text: root.action-text;
+				icon: root.action-icon;
+				clicked => { root.action(); }
 			}
 		}
 	}

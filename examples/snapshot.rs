@@ -5,9 +5,10 @@ use std::time::Duration;
 
 slint::include_modules!();
 
-const PAGES: [(Page, &str); 3] = [
+const PAGES: [(Page, &str); 4] = [
 	(Page::Genres, "genres"),
 	(Page::Playing, "playing"),
+	(Page::Upcoming, "upcoming"),
 	(Page::Settings, "settings"),
 ];
 
@@ -44,6 +45,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 			is_current: false,
 		},
 	])));
+	let songs = [
+		("Night Drive", "Low Pass Filter"),
+		(
+			"A Much Longer Title That Does Not Fit On One Line Of The List",
+			"Someone",
+		),
+		("Untagged Song", ""),
+		("Blue Room", "The Quiet Four"),
+	];
+	app.set_upcoming(ModelRc::new(VecModel::from_iter(songs.map(|(title, artist)| {
+		UpcomingItem {
+			id: "".into(),
+			title: title.into(),
+			artist: artist.into(),
+		}
+	}))));
 	app.set_clock("17:05".into());
 	app.set_uptime("Up 3d 4h".into());
 	app.set_dac_name("Fosi".into());
