@@ -604,6 +604,7 @@ mod tests {
 		fs::create_dir_all(&folder).unwrap();
 		let config = Config {
 			rotation: 0,
+			sleep_minutes: 0,
 			data_dir: folder.clone(),
 			dacs: Vec::new(),
 			sources: Vec::new(),
@@ -645,6 +646,7 @@ mod tests {
 		fs::create_dir_all(folder.join("asound")).unwrap();
 		let config = Config {
 			rotation: 0,
+			sleep_minutes: 0,
 			data_dir: folder.join("data"),
 			dacs: vec![Dac {
 				id: "Audio".into(),

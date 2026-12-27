@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 pub struct Config {
 	#[serde(default)]
 	pub rotation: u16,
+	#[serde(default = "defaultSleepMinutes")]
+	pub sleep_minutes: u32,
 	#[serde(default = "defaultDataDir")]
 	pub data_dir: PathBuf,
 	#[serde(default)]
@@ -27,6 +29,10 @@ pub struct Dac {
 pub struct Source {
 	pub name: String,
 	pub path: PathBuf,
+}
+
+fn defaultSleepMinutes() -> u32 {
+	10
 }
 
 fn defaultDataDir() -> PathBuf {

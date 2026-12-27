@@ -1,3 +1,4 @@
+mod backlight;
 mod config;
 mod cover;
 mod dac;
@@ -6,6 +7,7 @@ mod settings;
 mod sources;
 mod worker;
 
+use backlight::setBacklight;
 use dac::Card;
 use mpd::Output;
 use slint::{ComponentHandle, Image, ModelRc, VecModel};
@@ -17,6 +19,7 @@ use worker::{Genre, Request, Selection, Update, Worker};
 slint::include_modules!();
 
 const MPD_PORT: u16 = 6600;
+const BACKLIGHTS: &str = "/sys/class/backlight";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let path = std::env::args().nth(1).unwrap_or("/etc/hi-pi/config.toml".into());
@@ -28,6 +31,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let app = App::new()?;
 	let (requests, received) = channel();
 	connectCallbacks(&app, requests.clone());
+	connectScreen(&app, &config);
 
 	let weak_app = app.as_weak();
 	let worker = Worker::new(config, asoundDir(), MPD_PORT, chooseOutput, move |update| {
@@ -84,6 +88,13 @@ fn connectCallbacks(app: &App, requests: std::sync::mpsc::Sender<Request>) {
 	});
 }
 
+fn connectScreen(app: &App, config: &config::Config) {
+	// The app may have stopped while the screen was asleep
+	setBacklight(Path::new(BACKLIGHTS), true);
+	app.set_sleep_after(i64::from(config.sleep_minutes) * 60_000);
+	app.on_sleep_changed(|is_asleep| setBacklight(Path::new(BACKLIGHTS), !is_asleep));
+}
+
 fn showUpdate(app: &App, update: Update, cover: Option<cover::Pixels>) {
 	match update {
 		Update::Genres(genres) => {
@@ -125,5 +136,89 @@ fn buildGenreItem(genre: &Genre) -> GenreItem {
 			Selection::Unsorted => GenreKind::Unsorted,
 			Selection::Genre(_) => GenreKind::Tagged,
 		},
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+	use slint::platform::{update_timers_and_animations, Platform, PointerEventButton, WindowAdapter, WindowEvent};
+	use std::cell::Cell;
+	use std::rc::Rc;
+	use std::time::Duration;
+
+	struct TestPlatform {
+		window: Rc<MinimalSoftwareWindow>,
+		now: Rc<Cell<Duration>>,
+	}
+
+	impl Platform for TestPlatform {
+		fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+			Ok(self.window.clone())
+		}
+
+		fn duration_since_start(&self) -> Duration {
+			self.now.get()
+		}
+	}
+
+	#[test]
+	fn sleepsOnlyWhenIdleAndSilent() {
+		let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+		let now = Rc::new(Cell::new(Duration::ZERO));
+		slint::platform::set_platform(Box::new(TestPlatform {
+			window: window.clone(),
+			now: now.clone(),
+		}))
+		.unwrap();
+		let app = App::new().unwrap();
+		app.set_sleep_after(600_000);
+		app.show().unwrap();
+		window.set_size(slint::PhysicalSize::new(640, 360));
+		let wait = |minutes: u64| {
+			update_timers_and_animations();
+			now.set(now.get() + Duration::from_secs(minutes * 60));
+			update_timers_and_animations();
+		};
+		let tap = |x: f32, y: f32| {
+			let position = slint::LogicalPosition::new(x, y);
+			let button = PointerEventButton::Left;
+			window.dispatch_event(WindowEvent::PointerPressed { position, button });
+			update_timers_and_animations();
+			window.dispatch_event(WindowEvent::PointerReleased { position, button });
+			window.dispatch_event(WindowEvent::PointerExited);
+			update_timers_and_animations();
+		};
+
+		wait(9);
+		tap(400.0, 250.0);
+		wait(9);
+		assert!(!app.get_is_asleep(), "a touch should restart the wait");
+		wait(2);
+		assert!(app.get_is_asleep());
+
+		tap(36.0, 28.0);
+		assert!(!app.get_is_asleep());
+		assert!(
+			app.get_page() == Page::Genres,
+			"the first touch should only wake the screen"
+		);
+		tap(36.0, 28.0);
+		assert!(app.get_page() == Page::Settings);
+
+		app.set_is_playing(true);
+		wait(60);
+		assert!(!app.get_is_asleep(), "the screen should stay on while music plays");
+		app.set_is_playing(false);
+		wait(9);
+		assert!(!app.get_is_asleep(), "the wait should start when the music stops");
+		wait(2);
+		assert!(app.get_is_asleep());
+
+		tap(36.0, 28.0);
+		app.set_sleep_after(0);
+		wait(60);
+		assert!(!app.get_is_asleep(), "0 should turn sleep off");
 	}
 }

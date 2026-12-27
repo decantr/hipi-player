@@ -300,6 +300,8 @@ export component App inherits Window {
 	in property <int> duration;
 	in property <image> cover;
 	in property <bool> has-cover;
+	in property <duration> sleep-after;
+	out property <bool> is-asleep;
 	in-out property <Page> page: Page.genres;
 	callback play-genre(GenreItem);
 	callback toggle-play;
@@ -307,6 +309,27 @@ export component App inherits Window {
 	callback previous;
 	callback pick-dac(string);
 	callback rescan;
+	callback sleep-changed(bool);
+
+	idle-timer := Timer {
+		interval: root.sleep-after;
+		running: root.sleep-after > 0ms && !root.is-playing && !root.is-asleep;
+		triggered => { root.is-asleep = true; }
+	}
+
+	function noteActivity() {
+		if (idle-timer.running) {
+			idle-timer.restart();
+		}
+	}
+
+	changed is-asleep => { root.sleep-changed(root.is-asleep); }
+
+	changed is-playing => {
+		if (root.is-playing) {
+			root.is-asleep = false;
+		}
+	}
 
 	// Most switches finish sooner, and dimming for them only makes the screen flicker
 	Timer {
@@ -345,70 +368,86 @@ export component App inherits Window {
 	background: Theme.background;
 	default-font-family: "Noto Sans";
 
-	VerticalLayout {
-		if root.notice != "": Rectangle {
-			height: 36px;
-			background: Theme.accent;
+	// A touch area around everything also sees the touches that its children handle
+	activity := TouchArea {
+		changed has-hover => { root.noteActivity(); }
+		changed mouse-x => { root.noteActivity(); }
+		changed mouse-y => { root.noteActivity(); }
 
-			Text {
-				width: parent.width - 32px;
-				text: root.notice;
-				color: Theme.background;
-				font-size: 15px;
-				font-weight: 600;
-				overflow: elide;
+		VerticalLayout {
+			if root.notice != "": Rectangle {
+				height: 36px;
+				background: Theme.accent;
+
+				Text {
+					width: parent.width - 32px;
+					text: root.notice;
+					color: Theme.background;
+					font-size: 15px;
+					font-weight: 600;
+					overflow: elide;
+				}
+			}
+
+			Rectangle {
+				vertical-stretch: 1;
+
+				if root.page == Page.genres: GenrePage {
+					width: 100%;
+					height: 100%;
+					genres: root.genres;
+					has-song: root.has-song;
+					is-playing: root.is-playing;
+					song-title: root.song-title;
+					song-genre: root.song-genre;
+					is-switching: root.slow-switch != "";
+					play-genre(genre) => { root.play-genre(genre); root.page = Page.playing; }
+					open-playing => { root.page = Page.playing; }
+					open-settings => { root.page = Page.settings; }
+				}
+
+				if root.page == Page.playing: PlayingPage {
+					width: 100%;
+					height: 100%;
+					cover: root.cover;
+					has-cover: root.has-cover;
+					is-playing: root.is-playing;
+					song-title: root.song-title;
+					song-artist: root.song-artist;
+					song-genre: root.song-genre;
+					is-switching: root.slow-switch != "";
+					elapsed: root.elapsed;
+					duration: root.duration;
+					back => { root.page = Page.genres; }
+					toggle-play => { root.toggle-play(); }
+					next => { root.next(); }
+					previous => { root.previous(); }
+				}
+
+				if root.page == Page.settings: SettingsPage {
+					width: 100%;
+					height: 100%;
+					dacs: root.dacs;
+					is-switching: root.slow-switch != "";
+					spinning-dac: root.spinning-dac;
+					back => { root.page = Page.genres; }
+					pick-dac(id) => {
+						root.switching-to = id;
+						root.spinning-dac = id;
+						root.pick-dac(id);
+					}
+					rescan => { root.rescan(); }
+				}
 			}
 		}
+	}
 
-		Rectangle {
-			vertical-stretch: 1;
+	if root.is-asleep: Rectangle {
+		background: black;
 
-			if root.page == Page.genres: GenrePage {
-				width: 100%;
-				height: 100%;
-				genres: root.genres;
-				has-song: root.has-song;
-				is-playing: root.is-playing;
-				song-title: root.song-title;
-				song-genre: root.song-genre;
-				is-switching: root.slow-switch != "";
-				play-genre(genre) => { root.play-genre(genre); root.page = Page.playing; }
-				open-playing => { root.page = Page.playing; }
-				open-settings => { root.page = Page.settings; }
-			}
-
-			if root.page == Page.playing: PlayingPage {
-				width: 100%;
-				height: 100%;
-				cover: root.cover;
-				has-cover: root.has-cover;
-				is-playing: root.is-playing;
-				song-title: root.song-title;
-				song-artist: root.song-artist;
-				song-genre: root.song-genre;
-				is-switching: root.slow-switch != "";
-				elapsed: root.elapsed;
-				duration: root.duration;
-				back => { root.page = Page.genres; }
-				toggle-play => { root.toggle-play(); }
-				next => { root.next(); }
-				previous => { root.previous(); }
-			}
-
-			if root.page == Page.settings: SettingsPage {
-				width: 100%;
-				height: 100%;
-				dacs: root.dacs;
-				is-switching: root.slow-switch != "";
-				spinning-dac: root.spinning-dac;
-				back => { root.page = Page.genres; }
-				pick-dac(id) => {
-					root.switching-to = id;
-					root.spinning-dac = id;
-					root.pick-dac(id);
-				}
-				rescan => { root.rescan(); }
-			}
+		TouchArea {
+			mouse-cursor: MouseCursor.none;
+			clicked => { root.is-asleep = false; }
 		}
 	}
 }
