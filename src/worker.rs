@@ -244,6 +244,11 @@ impl<P: Fn(Update)> Worker<P> {
 		if !is_dropout {
 			self.lost_since = None;
 		}
+		// music-sync leaves this file after it has copied songs
+		if fs::remove_file(self.run_dir.join("rescan")).is_ok() {
+			let result = self.startUpdate();
+			self.report(result);
+		}
 
 		let cards = self.listNamedCards();
 		if cards != self.cards {
@@ -1109,6 +1114,13 @@ mod tests {
 		harness.waitFor(
 			"library to return",
 			|update| matches!(update, Update::Genres(genres) if genres.len() == 6),
+		);
+
+		fs::copy(folder.join("usb/one.mp3"), folder.join("usb/seven.mp3")).unwrap();
+		fs::write(folder.join("data/rescan"), "").unwrap();
+		harness.waitFor(
+			"the copied song",
+			|update| matches!(update, Update::Genres(genres) if genres[0].song_count == 7),
 		);
 
 		harness.requests.send(Request::Quit).unwrap();

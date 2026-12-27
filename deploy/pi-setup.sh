@@ -60,7 +60,7 @@ installPackages() {
 addMusicMount() {
 	[ -d /mnt/music ] || { mkdir /mnt/music && record "folder /mnt/music"; }
 	# Drives reformatted on a Mac can keep old format markers, so the types are tried and not detected
-	addFile /etc/systemd/system/hi-pi-music@.service <<-'EOF'
+	addFile /etc/systemd/system/hi-pi-music@.service <<-EOF
 		[Unit]
 		Description=Music drive %I
 		BindsTo=dev-%i.device
@@ -70,7 +70,7 @@ addMusicMount() {
 		Type=oneshot
 		RemainAfterExit=yes
 		ExecCondition=/bin/sh -c '! mountpoint -q /mnt/music'
-		ExecStart=/bin/mount -o ro -t exfat,vfat,ext4 /dev/%I /mnt/music
+		ExecStart=/bin/sh -c 'mount -o ro,uid=$player_uid,gid=$player_uid -t exfat,vfat /dev/%I /mnt/music || mount -o ro -t ext4 /dev/%I /mnt/music'
 		ExecStop=/bin/umount -l /mnt/music
 	EOF
 	addFile /etc/udev/rules.d/90-hi-pi-music.rules <<-'EOF'
@@ -80,6 +80,36 @@ addMusicMount() {
 	systemctl daemon-reload
 	udevadm control --reload
 	udevadm trigger --subsystem-match=block
+}
+
+allowMusicSync() {
+	addFile /usr/local/sbin/hi-pi-music <<-'EOF'
+		#!/bin/sh
+		# Unlocks the music drive until its input closes, so a lost connection locks it again
+
+		lock() {
+			sync
+			for _ in 1 2 3 4 5 6 7 8 9 10; do
+				mount -o remount,ro /mnt/music && echo "locked" && exit 0
+				sleep 1
+			done
+			echo "!! could not lock the music drive"
+			exit 1
+		}
+
+		mountpoint -q /mnt/music || { echo "!! no music drive is connected"; exit 1; }
+		trap lock EXIT
+		trap 'exit 1' HUP INT TERM
+		mount -o remount,rw /mnt/music || exit 1
+		echo "unlocked"
+		timeout 12h cat >/dev/null
+	EOF
+	chmod 755 /usr/local/sbin/hi-pi-music
+	rule="$player_user ALL=(root) NOPASSWD: /usr/local/sbin/hi-pi-music \"\""
+	# A mistake in this folder would stop sudo from working at all
+	echo "$rule" | visudo -cqf - || _error "the sudo rule for music-sync is not valid"
+	echo "$rule" | addFile /etc/sudoers.d/020_hi-pi-music
+	chmod 440 /etc/sudoers.d/020_hi-pi-music
 }
 
 reduceCardWrites() {
@@ -128,6 +158,7 @@ setup() {
 	addTailscaleSource
 	installPackages
 	addMusicMount
+	allowMusicSync
 	reduceCardWrites
 	if [ ! -e "/var/lib/systemd/linger/$player_user" ]; then
 		# Lets the player start at boot, before anyone logs in
@@ -149,6 +180,7 @@ state_dir=/var/lib/hi-pi-setup
 added_file="$state_dir/added"
 player_user="${SUDO_USER:-}"
 [ "$(id -u)" -eq 0 ] && [ -n "$player_user" ] || _error "run this with sudo, from the account that runs the player"
+player_uid=$(id -u "$player_user")
 
 case "$1" in
 	setup) setup ;;

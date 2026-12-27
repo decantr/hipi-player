@@ -71,48 +71,29 @@ component StatusBar inherits Rectangle {
 component MusicList {
 	in property <[MusicItem]> items;
 	in property <MusicItem> current;
-	in property <bool> has-scan-button;
-	in property <bool> is-scanning;
 	in property <bool> is-switching;
 	callback play(MusicItem);
-	callback rescan;
 
 	property <length> gap: 10px;
 	property <length> row-height: 64px + root.gap;
 	property <int> columns: root.width > root.height ? 2 : 1;
 	property <length> tile-width: (root.width - 32px - root.gap * (root.columns - 1)) / root.columns;
-	// The scan button comes after the first item, which is All Music
-	property <int> scan-cell: min(root.items.length, 1);
-	property <int> cell-count: root.items.length + (root.has-scan-button ? 1 : 0);
 	// Only the rows on the screen get a tile, because the Pi is too slow for thousands of them
 	property <int> first-row: max(0, floor(-list.content-y / root.row-height));
-	property <int> first-item: max(0, root.first-row * root.columns - 1);
-	property <int> tile-count: (ceil(root.height / root.row-height) + 1) * root.columns + 1;
+	property <int> first-item: root.first-row * root.columns;
+	property <int> tile-count: (ceil(root.height / root.row-height) + 1) * root.columns;
 
 	list := Flickable {
 		content-width: self.width;
-		content-height: ceil(root.cell-count / root.columns) * root.row-height + root.gap;
-
-		if root.has-scan-button: TextButton {
-			x: 16px + mod(root.scan-cell, root.columns) * (root.tile-width + root.gap);
-			y: floor(root.scan-cell / root.columns) * root.row-height;
-			width: root.tile-width;
-			height: 64px;
-			text: root.is-scanning ? "Scanning" : "Scan for changes";
-			icon: @image-url("icons/scan.svg");
-			is-busy: root.is-scanning;
-			enabled: !root.is-switching;
-			clicked => { root.rescan(); }
-		}
+		content-height: ceil(root.items.length / root.columns) * root.row-height + root.gap;
 
 		for slot in root.tile-count: Tile {
 			property <int> index: root.first-item + slot;
-			property <int> cell: root.has-scan-button && self.index >= root.scan-cell ? self.index + 1 : self.index;
 			property <MusicItem> item: root.items[self.index];
 
 			visible: self.index < root.items.length;
-			x: 16px + mod(self.cell, root.columns) * (root.tile-width + root.gap);
-			y: floor(self.cell / root.columns) * root.row-height;
+			x: 16px + mod(self.index, root.columns) * (root.tile-width + root.gap);
+			y: floor(self.index / root.columns) * root.row-height;
 			width: root.tile-width;
 			title: self.item.title;
 			subtitle: self.item.artist;
@@ -173,10 +154,22 @@ component MusicPage {
 				}
 			}
 
-			TextButton {
-				text: "Settings";
-				icon: @image-url("icons/settings.svg");
-				clicked => { root.open-settings(); }
+			HorizontalLayout {
+				spacing: 10px;
+
+				TextButton {
+					text: "Scan";
+					icon: @image-url("icons/scan.svg");
+					is-busy: root.is-scanning;
+					enabled: !root.is-switching;
+					clicked => { root.rescan(); }
+				}
+
+				TextButton {
+					text: "Settings";
+					icon: @image-url("icons/settings.svg");
+					clicked => { root.open-settings(); }
+				}
 			}
 		}
 
@@ -188,11 +181,8 @@ component MusicPage {
 				height: 100%;
 				items: root.genres;
 				current: root.current;
-				has-scan-button: true;
-				is-scanning: root.is-scanning;
 				is-switching: root.is-switching;
 				play(item) => { root.play-music(item); }
-				rescan => { root.rescan(); }
 			}
 
 			if root.tab == MusicTab.artists: MusicList {
