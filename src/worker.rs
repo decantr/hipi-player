@@ -4,6 +4,7 @@ use crate::dac::{chooseCard, listCards, setLevel, Card, DEFAULT_LEVEL};
 use crate::mpd::{getField, musicDir, quote, stateFile, Error, Fields, Output, Server};
 use crate::settings::{readSetting, saveSetting};
 use crate::sources::{linkSources, listAvailable};
+use crate::tailscale;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -11,6 +12,7 @@ use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_millis(500);
 const TICKS_PER_CHECK: u32 = 4;
+const TAILSCALE_SOCKET: &str = "/run/tailscale/tailscaled.sock";
 // Plugging in a USB device can make the Pi drop the music drive for a few seconds
 const DROPOUT_LIMIT: Duration = Duration::from_secs(8);
 const MAX_RESUME_TRIES: u32 = 10;
@@ -71,6 +73,7 @@ pub struct Status {
 	pub sources: String,
 	pub has_network: bool,
 	pub has_airplay: bool,
+	pub has_tailscale: bool,
 }
 
 pub enum Request {
@@ -358,13 +361,15 @@ impl<P: Fn(Update)> Worker<P> {
 	}
 
 	fn publishStatus(&mut self) {
+		let has_network = hasNetwork();
 		let status = Status {
 			clock: readClock(),
 			uptime: readUptime(),
 			dac: self.current.as_ref().map(|card| card.name.clone()).unwrap_or_default(),
 			sources: self.available.join(", "),
-			has_network: hasNetwork(),
+			has_network,
 			has_airplay: self.airplay.as_ref().is_some_and(AirPlay::isConnected),
+			has_tailscale: has_network && tailscale::isOnline(Path::new(TAILSCALE_SOCKET)),
 		};
 		if self.status.as_ref() != Some(&status) {
 			self.status = Some(status.clone());

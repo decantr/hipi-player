@@ -30,6 +30,30 @@ component StatusText inherits Text {
 	vertical-alignment: center;
 }
 
+component StatusIcon {
+	in property <image> icon;
+	in property <bool> is-off;
+
+	width: 18px;
+
+	Image {
+		width: 16px;
+		height: 16px;
+		source: root.icon;
+		colorize: Theme.muted;
+		opacity: root.is-off ? 0.4 : 1;
+	}
+
+	if root.is-off: Image {
+		x: root.width - self.width + 1px;
+		y: (root.height + 16px) / 2 - self.height + 1px;
+		width: 9px;
+		height: 9px;
+		source: @image-url("icons/cross.svg");
+		colorize: Theme.accent;
+	}
+}
+
 component StatusBar inherits Rectangle {
 	in property <string> clock;
 	in property <string> uptime;
@@ -37,6 +61,7 @@ component StatusBar inherits Rectangle {
 	in property <string> source-names;
 	in property <bool> has-network;
 	in property <bool> has-airplay;
+	in property <bool> has-tailscale;
 
 	height: 24px;
 	background: Theme.surface;
@@ -55,8 +80,8 @@ component StatusBar inherits Rectangle {
 			horizontal-stretch: 1;
 		}
 
-		if root.has-airplay: StatusText {
-			text: "AirPlay";
+		if root.has-airplay: StatusIcon {
+			icon: @image-url("icons/airplay.svg");
 		}
 
 		StatusText {
@@ -67,8 +92,14 @@ component StatusBar inherits Rectangle {
 			text: root.source-names;
 		}
 
-		StatusText {
-			text: root.has-network ? "Online" : "No network";
+		StatusIcon {
+			icon: @image-url("icons/tailscale.svg");
+			is-off: !root.has-tailscale;
+		}
+
+		StatusIcon {
+			icon: @image-url("icons/network.svg");
+			is-off: !root.has-network;
 		}
 	}
 }
@@ -570,6 +601,7 @@ export component App inherits Window {
 	in property <string> source-names;
 	in property <bool> has-network;
 	in property <bool> has-airplay;
+	in property <bool> has-tailscale;
 	in-out property <bool> shows-status-bar: true;
 	in property <duration> sleep-after;
 	out property <bool> is-asleep;
@@ -702,6 +734,7 @@ export component App inherits Window {
 				source-names: root.source-names;
 				has-network: root.has-network;
 				has-airplay: root.has-airplay;
+				has-tailscale: root.has-tailscale;
 			}
 
 			Rectangle {

@@ -98,8 +98,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	app.set_uptime("Up 3d 4h".into());
 	app.set_dac_name("Fosi".into());
 	app.set_source_names("USB".into());
-	app.set_has_network(true);
-	app.set_has_airplay(true);
 	app.set_has_song(true);
 	app.set_is_playing(true);
 	app.set_song_title("A Much Longer Title That Needs More Than One Line".into());
@@ -132,6 +130,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		match PAGES.get(index) {
 			Some((page, tab, name)) => {
 				app.set_is_airplay(*name == "airplay");
+				app.set_has_airplay(*name == "airplay");
+				app.set_has_network(*name != "settings");
+				app.set_has_tailscale(*name != "settings");
 				app.set_page(*page);
 				app.set_tab(*tab);
 				if *page == Page::Settings {

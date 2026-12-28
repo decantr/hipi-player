@@ -8,6 +8,7 @@ mod display;
 mod mpd;
 mod settings;
 mod sources;
+mod tailscale;
 mod worker;
 
 use backlight::setBacklight;
@@ -174,6 +175,7 @@ fn showUpdate(app: &App, update: Update, cover: Option<cover::Pixels>) {
 			app.set_source_names(status.sources.into());
 			app.set_has_network(status.has_network);
 			app.set_has_airplay(status.has_airplay);
+			app.set_has_tailscale(status.has_tailscale);
 		}
 	}
 }
