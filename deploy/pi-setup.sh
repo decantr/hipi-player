@@ -112,6 +112,39 @@ allowMusicSync() {
 	chmod 440 /etc/sudoers.d/020_hi-pi-music
 }
 
+useNetworkd() {
+	mkdir -p /etc/systemd/network /etc/systemd/networkd.conf.d /etc/systemd/resolved.conf.d
+	# Without the client setting, the router sees a new device and gives it another address
+	addFile /etc/systemd/network/10-hi-pi.network <<-'EOF'
+		[Match]
+		Name=eth0
+
+		[Network]
+		DHCP=yes
+
+		[DHCPv4]
+		ClientIdentifier=mac
+	EOF
+	# Tailscale adds its own routes, and networkd would remove them
+	addFile /etc/systemd/networkd.conf.d/hi-pi.conf <<-'EOF'
+		[Network]
+		ManageForeignRoutes=no
+		ManageForeignRoutingPolicyRules=no
+	EOF
+	# Avahi already answers for hi-pi.local
+	addFile /etc/systemd/resolved.conf.d/hi-pi.conf <<-'EOF'
+		[Resolve]
+		MulticastDNS=no
+		LLMNR=no
+	EOF
+	record "enable systemd-networkd"
+	systemctl enable systemd-networkd.service
+	record "disable NetworkManager"
+	# Stopping it now would cut the connection that runs this script
+	systemctl disable NetworkManager.service NetworkManager-dispatcher.service \
+		NetworkManager-wait-online.service wpa_supplicant.service
+}
+
 reduceCardWrites() {
 	# A power cut during a write can damage the SD card, so swap stays in memory
 	mkdir -p /etc/rpi/swap.conf.d
@@ -190,13 +223,14 @@ setup() {
 	allowMusicSync
 	reduceCardWrites
 	disableUnused
+	useNetworkd
 	if [ ! -e "/var/lib/systemd/linger/$player_user" ]; then
 		# Lets the player start at boot, before anyone logs in
 		record "linger $player_user"
 		loginctl enable-linger "$player_user"
 	fi
 	lockBoot
-	_info "setup done, now run: make pi-tailscale, then make player-deploy"
+	_info "setup done, now restart the Pi, then run: make pi-tailscale and make player-deploy"
 }
 
 status() {
@@ -205,7 +239,7 @@ status() {
 	cat "$added_file"
 }
 
-packages="tailscale mpd alsa-utils rsync libinput10 libxkbcommon0 libgbm1 libegl1 libgles2 libgl1-mesa-dri libfontconfig1 fonts-noto-core fonts-noto-cjk"
+packages="tailscale systemd-resolved mpd alsa-utils rsync libinput10 libxkbcommon0 libgbm1 libegl1 libgles2 libgl1-mesa-dri libfontconfig1 fonts-noto-core fonts-noto-cjk"
 state_dir=/var/lib/hi-pi-setup
 added_file="$state_dir/added"
 player_user="${SUDO_USER:-}"
