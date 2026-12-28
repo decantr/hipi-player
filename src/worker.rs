@@ -223,6 +223,23 @@ impl<P: Fn(Update)> Worker<P> {
 	}
 
 	fn checkHardware(&mut self) {
+		// MPD must know the DACs when it starts, and the first scan below starts it
+		let cards = self.listNamedCards();
+		if cards != self.cards {
+			self.cards = cards;
+			self.publishDacs();
+		}
+		let is_connected = self
+			.current
+			.as_ref()
+			.is_some_and(|current| self.cards.contains(current));
+		if !(is_connected && self.playing.is_playing) {
+			let preferred: Vec<_> = self.config.dacs.iter().map(|dac| dac.id.clone()).collect();
+			let chosen = chooseCard(&self.cards, self.picked.as_deref(), &preferred).cloned();
+			self.useCard(chosen, false);
+		}
+		self.prepareNewCards();
+
 		let available = listAvailable(&self.config.sources);
 		let has_lost_source = self.available.iter().any(|name| !available.contains(name));
 		let is_dropout = has_lost_source && self.lost_since.get_or_insert_with(Instant::now).elapsed() < DROPOUT_LIMIT;
@@ -249,22 +266,6 @@ impl<P: Fn(Update)> Worker<P> {
 			let result = self.startUpdate();
 			self.report(result);
 		}
-
-		let cards = self.listNamedCards();
-		if cards != self.cards {
-			self.cards = cards;
-			self.publishDacs();
-		}
-		let is_connected = self
-			.current
-			.as_ref()
-			.is_some_and(|current| self.cards.contains(current));
-		if !(is_connected && self.playing.is_playing) {
-			let preferred: Vec<_> = self.config.dacs.iter().map(|dac| dac.id.clone()).collect();
-			let chosen = chooseCard(&self.cards, self.picked.as_deref(), &preferred).cloned();
-			self.useCard(chosen, false);
-		}
-		self.prepareNewCards();
 	}
 
 	// MPD only learns about a new DAC when it starts, so do that before someone picks it
@@ -915,6 +916,32 @@ mod tests {
 			.any(|update| matches!(update, Update::Notice(notice) if notice.contains("already in use")));
 		fs::remove_dir_all(&folder).unwrap();
 		assert!(has_notice);
+	}
+
+	#[test]
+	#[ignore = "needs mpd"]
+	fn startsMpdOnceWithTheConnectedDacs() {
+		let folder = std::env::temp_dir().join(format!("hi-pi-start-{}", std::process::id()));
+		let asound = folder.join("asound");
+		fs::create_dir_all(asound.join("Audio")).unwrap();
+		fs::write(asound.join("Audio/usbid"), "").unwrap();
+		fs::write(asound.join("cards"), " 0 [Audio]: USB-Audio - Fosi\n").unwrap();
+		let config = Config {
+			rotation: 0,
+			sleep_minutes: 0,
+			data_dir: folder.clone(),
+			dacs: Vec::new(),
+			sources: Vec::new(),
+		};
+		let free_port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let port = free_port.local_addr().unwrap().port();
+		drop(free_port);
+		let mut worker = Worker::new(config, asound, port, |_| Output::Silent, |_| {});
+		worker.checkHardware();
+		let is_ready = worker.server.as_ref().is_some_and(|server| server.hasOutput("Audio"));
+		worker.stopServer();
+		fs::remove_dir_all(&folder).unwrap();
+		assert!(is_ready, "the first start should already know the DAC");
 	}
 
 	#[test]
