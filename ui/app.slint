@@ -36,6 +36,7 @@ component StatusBar inherits Rectangle {
 	in property <string> dac-name;
 	in property <string> source-names;
 	in property <bool> has-network;
+	in property <bool> has-airplay;
 
 	height: 24px;
 	background: Theme.surface;
@@ -52,6 +53,10 @@ component StatusBar inherits Rectangle {
 		StatusText {
 			text: root.uptime;
 			horizontal-stretch: 1;
+		}
+
+		if root.has-airplay: StatusText {
+			text: "AirPlay";
 		}
 
 		StatusText {
@@ -98,7 +103,7 @@ component MusicList {
 			title: self.item.title;
 			subtitle: self.item.artist;
 			detail: self.item.song-count > 0 ? self.item.song-count : "";
-			is-active: self.item.title != "" && self.item.kind == root.current.kind && self.item.name == root.current.name && self.item.artist == root.current.artist;
+			is-active: root.current.title != "" && self.item.kind == root.current.kind && self.item.name == root.current.name && self.item.artist == root.current.artist;
 			enabled: !root.is-switching;
 			clicked => { root.play(self.item); }
 		}
@@ -257,11 +262,13 @@ component PlayingPage {
 	in property <int> elapsed;
 	in property <int> duration;
 	in property <bool> is-switching;
+	in property <bool> is-airplay;
 	callback back;
 	callback open-upcoming;
 	callback toggle-play;
 	callback next;
 	callback previous;
+	callback stop-airplay;
 
 	pure function formatTime(seconds: int) -> string {
 		return floor(seconds / 60) + ":" + (mod(seconds, 60) < 10 ? "0" : "") + mod(seconds, 60);
@@ -269,9 +276,9 @@ component PlayingPage {
 
 	VerticalLayout {
 		Header {
-			title: root.collection;
+			title: root.is-airplay ? "AirPlay" : root.collection;
 			back-text: "Back to All Music";
-			action-text: "Upcoming";
+			action-text: root.is-airplay ? "" : "Upcoming";
 			action-icon: @image-url("icons/list.svg");
 			action => { root.open-upcoming(); }
 			back => { root.back(); }
@@ -358,7 +365,20 @@ component PlayingPage {
 					}
 				}
 
-				HorizontalLayout {
+				if root.is-airplay: HorizontalLayout {
+					alignment: center;
+					height: 72px;
+					padding-top: 13px;
+					padding-bottom: 13px;
+
+					TextButton {
+						text: "Stop AirPlay";
+						icon: @image-url("icons/stop.svg");
+						clicked => { root.stop-airplay(); }
+					}
+				}
+
+				if !root.is-airplay: HorizontalLayout {
 					alignment: space-around;
 
 					IconButton {
@@ -536,6 +556,7 @@ export component App inherits Window {
 	property <string> slow-switch;
 	property <string> spinning-dac;
 	in property <bool> has-song;
+	in property <bool> is-airplay;
 	in property <bool> is-playing;
 	in property <string> song-title;
 	in property <string> song-artist;
@@ -548,6 +569,7 @@ export component App inherits Window {
 	in property <string> dac-name;
 	in property <string> source-names;
 	in property <bool> has-network;
+	in property <bool> has-airplay;
 	in-out property <bool> shows-status-bar: true;
 	in property <duration> sleep-after;
 	out property <bool> is-asleep;
@@ -560,6 +582,7 @@ export component App inherits Window {
 	callback previous;
 	callback pick-dac(string);
 	callback rescan;
+	callback stop-airplay;
 	callback set-screen-power(bool);
 	callback status-bar-changed(bool);
 
@@ -631,6 +654,12 @@ export component App inherits Window {
 		}
 	}
 
+	changed is-airplay => {
+		if (root.is-airplay) {
+			root.page = Page.playing;
+		}
+	}
+
 	changed has-song => {
 		if (!root.has-song && (root.page == Page.playing || root.page == Page.upcoming)) {
 			root.page = Page.music;
@@ -672,6 +701,7 @@ export component App inherits Window {
 				dac-name: root.dac-name;
 				source-names: root.source-names;
 				has-network: root.has-network;
+				has-airplay: root.has-airplay;
 			}
 
 			Rectangle {
@@ -705,6 +735,8 @@ export component App inherits Window {
 					song-title: root.song-title;
 					song-artist: root.song-artist;
 					collection: root.current-music.title;
+					is-airplay: root.is-airplay;
+					stop-airplay => { root.stop-airplay(); }
 					is-switching: root.slow-switch != "";
 					elapsed: root.elapsed;
 					duration: root.duration;

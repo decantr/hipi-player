@@ -5,11 +5,12 @@ use std::time::Duration;
 
 slint::include_modules!();
 
-const PAGES: [(Page, MusicTab, &str); 6] = [
+const PAGES: [(Page, MusicTab, &str); 7] = [
 	(Page::Music, MusicTab::Genres, "genres"),
 	(Page::Music, MusicTab::Artists, "artists"),
 	(Page::Music, MusicTab::Albums, "albums"),
 	(Page::Playing, MusicTab::Genres, "playing"),
+	(Page::Playing, MusicTab::Genres, "airplay"),
 	(Page::Upcoming, MusicTab::Genres, "upcoming"),
 	(Page::Settings, MusicTab::Genres, "settings"),
 ];
@@ -98,6 +99,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	app.set_dac_name("Fosi".into());
 	app.set_source_names("USB".into());
 	app.set_has_network(true);
+	app.set_has_airplay(true);
 	app.set_has_song(true);
 	app.set_is_playing(true);
 	app.set_song_title("A Much Longer Title That Needs More Than One Line".into());
@@ -128,7 +130,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 			.expect("the snapshot should be saved");
 		}
 		match PAGES.get(index) {
-			Some((page, tab, _)) => {
+			Some((page, tab, name)) => {
+				app.set_is_airplay(*name == "airplay");
 				app.set_page(*page);
 				app.set_tab(*tab);
 				if *page == Page::Settings {

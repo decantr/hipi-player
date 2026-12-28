@@ -49,7 +49,7 @@ pub struct Client {
 }
 
 impl Client {
-	fn connect(port: u16) -> Result<Self, Error> {
+	pub fn connect(port: u16) -> Result<Self, Error> {
 		let stream = TcpStream::connect(("127.0.0.1", port))?;
 		stream.set_read_timeout(Some(Duration::from_secs(10)))?;
 		stream.set_nodelay(true)?;

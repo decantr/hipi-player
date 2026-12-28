@@ -1,3 +1,4 @@
+use crate::airplay::{hasConnection, AirPlay};
 use crate::config::{Config, Dac};
 use crate::dac::{chooseCard, listCards, setLevel, Card, DEFAULT_LEVEL};
 use crate::mpd::{getField, musicDir, quote, stateFile, Error, Fields, Output, Server};
@@ -14,6 +15,7 @@ const TICKS_PER_CHECK: u32 = 4;
 const DROPOUT_LIMIT: Duration = Duration::from_secs(8);
 const MAX_RESUME_TRIES: u32 = 10;
 const UPCOMING_LIMIT: usize = 50;
+const AIRPLAY_RETRY: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Selection {
@@ -55,6 +57,7 @@ pub struct Playing {
 	pub title: String,
 	pub artist: String,
 	pub selection: Option<Selection>,
+	pub is_airplay: bool,
 	pub is_playing: bool,
 	pub elapsed: u32,
 	pub duration: u32,
@@ -67,6 +70,7 @@ pub struct Status {
 	pub dac: String,
 	pub sources: String,
 	pub has_network: bool,
+	pub has_airplay: bool,
 }
 
 pub enum Request {
@@ -75,6 +79,7 @@ pub enum Request {
 	TogglePlay,
 	Next,
 	Previous,
+	StopAirPlay,
 	PickDac(String),
 	Rescan,
 	Quit,
@@ -116,6 +121,10 @@ pub struct Worker<P: Fn(Update)> {
 	lost_since: Option<Instant>,
 	resume_point: Option<(String, u32)>,
 	resume_tries: u32,
+	airplay: Option<AirPlay>,
+	airplay_program: PathBuf,
+	airplay_started: Option<Instant>,
+	shown: Playing,
 }
 
 impl<P: Fn(Update)> Worker<P> {
@@ -144,6 +153,10 @@ impl<P: Fn(Update)> Worker<P> {
 			lost_since: None,
 			resume_point: None,
 			resume_tries: 0,
+			airplay: None,
+			airplay_program: "shairport-sync".into(),
+			airplay_started: None,
+			shown: Playing::default(),
 		}
 	}
 
@@ -157,6 +170,7 @@ impl<P: Fn(Update)> Worker<P> {
 				self.publishStatus();
 			}
 			tick = tick.wrapping_add(1);
+			self.updateAirPlay();
 			let result = self.refresh();
 			self.report(result);
 			match requests.recv_timeout(TICK) {
@@ -233,7 +247,7 @@ impl<P: Fn(Update)> Worker<P> {
 			.current
 			.as_ref()
 			.is_some_and(|current| self.cards.contains(current));
-		if !(is_connected && self.playing.is_playing) {
+		if !(is_connected && self.shown.is_playing) {
 			let preferred: Vec<_> = self.config.dacs.iter().map(|dac| dac.id.clone()).collect();
 			let chosen = chooseCard(&self.cards, self.picked.as_deref(), &preferred).cloned();
 			self.useCard(chosen, false);
@@ -350,6 +364,7 @@ impl<P: Fn(Update)> Worker<P> {
 			dac: self.current.as_ref().map(|card| card.name.clone()).unwrap_or_default(),
 			sources: self.available.join(", "),
 			has_network: hasNetwork(),
+			has_airplay: self.airplay.is_some() && hasConnection(),
 		};
 		if self.status.as_ref() != Some(&status) {
 			self.status = Some(status.clone());
@@ -357,7 +372,90 @@ impl<P: Fn(Update)> Worker<P> {
 		}
 	}
 
+	fn updateAirPlay(&mut self) {
+		let wanted = self.current.as_ref().map(|card| card.id.clone());
+		let is_outdated = self
+			.airplay
+			.as_mut()
+			.is_some_and(|airplay| airplay.hasStopped() || Some(&airplay.card_id) != wanted.as_ref());
+		if is_outdated {
+			self.airplay = None;
+		}
+		if let Some(airplay) = self.airplay.as_mut() {
+			airplay.update();
+			return;
+		}
+		let has_waited = self
+			.airplay_started
+			.is_none_or(|started| started.elapsed() > AIRPLAY_RETRY);
+		let Some(card_id) = wanted.filter(|_| has_waited && !self.config.airplay_name.is_empty()) else {
+			return;
+		};
+		self.airplay_started = Some(Instant::now());
+		match AirPlay::start(
+			&self.airplay_program,
+			&self.run_dir,
+			&self.config.airplay_name,
+			&card_id,
+		) {
+			Ok(airplay) => self.airplay = Some(airplay),
+			Err(error) => {
+				eprintln!("!! AirPlay is off, could not start it: {error}");
+				self.config.airplay_name.clear();
+			}
+		}
+	}
+
+	fn stopAirPlay(&mut self) {
+		if self.airplay.as_ref().is_some_and(|airplay| airplay.session.isShown()) {
+			self.airplay = None;
+			self.airplay_started = None;
+		}
+	}
+
+	fn publishPlaying(&mut self) -> Result<(), Error> {
+		let was_airplay = self.shown.is_airplay;
+		let session = self.airplay.as_ref().map(|airplay| &airplay.session);
+		let shown = match session.filter(|session| session.isShown()) {
+			Some(session) => Playing {
+				file: "airplay".into(),
+				title: session.title.clone(),
+				artist: session.artist.clone(),
+				selection: None,
+				is_airplay: true,
+				is_playing: session.is_playing,
+				elapsed: session.elapsed() as u32,
+				duration: session.duration as u32,
+			},
+			None => self.playing.clone(),
+		};
+		if shown != self.shown {
+			self.shown = shown.clone();
+			(self.publish)(Update::Playing(shown));
+		}
+		if !self.shown.is_airplay {
+			return if was_airplay { self.loadCover() } else { Ok(()) };
+		}
+		if let Some(airplay) = self.airplay.as_mut() {
+			if airplay.takeNewCover() || !was_airplay {
+				(self.publish)(Update::Cover(airplay.session.cover.clone()));
+			}
+		}
+		Ok(())
+	}
+
 	fn handle(&mut self, request: Request) -> Result<(), Error> {
+		if matches!(
+			request,
+			Request::Play(_)
+				| Request::PlaySong(_)
+				| Request::TogglePlay
+				| Request::Next
+				| Request::Previous
+				| Request::StopAirPlay
+		) {
+			self.stopAirPlay();
+		}
 		match request {
 			Request::Play(selection) => self.play(selection)?,
 			Request::PlaySong(id) if self.current.is_some() => {
@@ -387,7 +485,12 @@ impl<P: Fn(Update)> Worker<P> {
 				(self.publish)(Update::Switching(None));
 			}
 			Request::Rescan => self.startUpdate()?,
-			Request::PlaySong(_) | Request::TogglePlay | Request::Next | Request::Previous | Request::Quit => {}
+			Request::PlaySong(_)
+			| Request::TogglePlay
+			| Request::Next
+			| Request::Previous
+			| Request::StopAirPlay
+			| Request::Quit => {}
 		}
 		Ok(())
 	}
@@ -447,12 +550,10 @@ impl<P: Fn(Update)> Worker<P> {
 		let song = self.send(&["currentsong"])?;
 		let playing = readPlaying(&status, &song, self.selection.as_ref());
 		let has_new_song = playing.file != self.playing.file;
-		if playing != self.playing {
-			self.playing = playing.clone();
-			(self.publish)(Update::Playing(playing));
-		}
+		self.playing = playing;
+		self.publishPlaying()?;
 		self.updateNotice(&status);
-		if has_new_song {
+		if has_new_song && !self.shown.is_airplay {
 			self.loadCover()?;
 		}
 		self.loadUpcoming(&status)?;
@@ -715,6 +816,7 @@ fn readPlaying(status: &Fields, song: &Fields, selection: Option<&Selection>) ->
 		title: readTitle(song),
 		artist: getField(song, "Artist").unwrap_or_default().to_string(),
 		selection: selection.cloned(),
+		is_airplay: false,
 		is_playing: getField(status, "state") == Some("play"),
 		elapsed: seconds("elapsed"),
 		duration: seconds("duration"),
@@ -724,9 +826,11 @@ fn readPlaying(status: &Fields, song: &Fields, selection: Option<&Selection>) ->
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::airplay::pauseMusic;
 	use crate::config::Source;
 	use std::io::{Read, Write};
 	use std::net::TcpStream;
+	use std::os::unix::fs::PermissionsExt;
 	use std::process::Command;
 	use std::sync::mpsc::{channel, Sender};
 	use std::thread;
@@ -836,6 +940,23 @@ mod tests {
 		assert!(!hasDefaultRoute(&format!("{header}eth0\t0000000A\t00000000\n")));
 	}
 
+	// Sends what Shairport Sync does when a phone starts to play
+	const RECEIVER: &str = r#"#!/bin/sh
+folder=$(dirname "$2")
+item() {
+	printf '<item><type>0</type><code>%s</code><length>1</length>\n<data encoding="base64">\n%s</data></item>\n' "$1" "$2"
+}
+trap 'exit 0' TERM
+while :; do
+	if rm "$folder/airplay-begins" 2>/dev/null; then
+		item 61626567 ""
+		item 6d696e6d U29uZw==
+		item 50494354 anBlZw==
+	fi
+	sleep 0.1
+done
+"#;
+
 	struct Harness {
 		folder: PathBuf,
 		requests: Sender<Request>,
@@ -892,6 +1013,7 @@ mod tests {
 		let config = Config {
 			rotation: 0,
 			sleep_minutes: 0,
+			airplay_name: String::new(),
 			data_dir: folder.clone(),
 			dacs: Vec::new(),
 			sources: Vec::new(),
@@ -929,6 +1051,7 @@ mod tests {
 		let config = Config {
 			rotation: 0,
 			sleep_minutes: 0,
+			airplay_name: String::new(),
 			data_dir: folder.clone(),
 			dacs: Vec::new(),
 			sources: Vec::new(),
@@ -960,6 +1083,7 @@ mod tests {
 		let config = Config {
 			rotation: 0,
 			sleep_minutes: 0,
+			airplay_name: "Test".into(),
 			data_dir: folder.join("data"),
 			dacs: vec![Dac {
 				id: "Audio".into(),
@@ -981,7 +1105,10 @@ mod tests {
 		harness.setCards(&["PS100", "Audio"]);
 		fs::write(folder.join("data/mpd.db"), "info_begin\nformat: 2\nmpd_ver").unwrap();
 		fs::write(folder.join("data/dac"), "").unwrap();
-		let worker = Worker::new(
+		let receiver = folder.join("receiver.sh");
+		fs::write(&receiver, RECEIVER).unwrap();
+		fs::set_permissions(&receiver, fs::Permissions::from_mode(0o755)).unwrap();
+		let mut worker = Worker::new(
 			config,
 			folder.join("asound"),
 			TEST_PORT,
@@ -990,6 +1117,7 @@ mod tests {
 				let _ = publish.send(update);
 			},
 		);
+		worker.airplay_program = receiver;
 		let thread = thread::spawn(move || worker.run(received));
 
 		let Update::Genres(genres) = harness.waitFor(
@@ -1149,6 +1277,22 @@ mod tests {
 			"the copied song",
 			|update| matches!(update, Update::Genres(genres) if genres[0].song_count == 7),
 		);
+
+		harness.requests.send(Request::Play(Selection::All)).unwrap();
+		harness.waitForSong("local music", |playing| playing.is_playing);
+		for request in [Request::Play(Selection::All), Request::StopAirPlay] {
+			pauseMusic(TEST_PORT, &folder.join("asound"));
+			fs::write(folder.join("data/airplay-begins"), "").unwrap();
+			harness.waitForSong("AirPlay to take over", |playing| {
+				playing.is_airplay && playing.is_playing && playing.title == "Song"
+			});
+			harness.waitFor("its cover", |update| *update == Update::Cover(b"jpeg".to_vec()));
+			let is_local = matches!(request, Request::Play(_));
+			harness.requests.send(request).unwrap();
+			harness.waitForSong("AirPlay to stop", |playing| {
+				!playing.is_airplay && playing.is_playing == is_local && !playing.file.is_empty()
+			});
+		}
 
 		harness.requests.send(Request::Quit).unwrap();
 		thread.join().unwrap();

@@ -1,3 +1,4 @@
+mod airplay;
 mod backlight;
 mod config;
 mod cover;
@@ -25,6 +26,10 @@ const MPD_PORT: u16 = 6600;
 const BACKLIGHTS: &str = "/sys/class/backlight";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+	if airplay::isPauseCommand(std::env::args().nth(1).as_deref()) {
+		airplay::pauseMusic(MPD_PORT, &asoundDir());
+		return Ok(());
+	}
 	let path = std::env::args().nth(1).unwrap_or("/etc/hi-pi/config.toml".into());
 	let config = config::loadConfig(Path::new(&path))?;
 	if config.rotation != 0 {
@@ -76,6 +81,7 @@ fn connectCallbacks(app: &App, requests: std::sync::mpsc::Sender<Request>) {
 	app.on_toggle_play(sender(|| Request::TogglePlay));
 	app.on_next(sender(|| Request::Next));
 	app.on_previous(sender(|| Request::Previous));
+	app.on_stop_airplay(sender(|| Request::StopAirPlay));
 	app.on_rescan(sender(|| Request::Rescan));
 	let play_requests = requests.clone();
 	app.on_play_music(move |item| {
@@ -128,6 +134,7 @@ fn showUpdate(app: &App, update: Update, cover: Option<cover::Pixels>) {
 		}
 		Update::Playing(playing) => {
 			app.set_has_song(!playing.file.is_empty());
+			app.set_is_airplay(playing.is_airplay);
 			app.set_song_title(playing.title.into());
 			app.set_song_artist(playing.artist.into());
 			app.set_current_music(playing.selection.as_ref().map(buildMusicItem).unwrap_or_default());
@@ -166,6 +173,7 @@ fn showUpdate(app: &App, update: Update, cover: Option<cover::Pixels>) {
 			app.set_dac_name(status.dac.into());
 			app.set_source_names(status.sources.into());
 			app.set_has_network(status.has_network);
+			app.set_has_airplay(status.has_airplay);
 		}
 	}
 }
