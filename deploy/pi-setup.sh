@@ -119,10 +119,15 @@ reduceCardWrites() {
 		[Main]
 		Mechanism=zram
 	EOF
-	mkdir -p /etc/systemd/system/tailscaled.service.d
+	mkdir -p /etc/systemd/system/tailscaled.service.d /etc/systemd/timesyncd.conf.d
 	addFile /etc/systemd/system/tailscaled.service.d/hi-pi.conf <<-'EOF'
 		[Service]
 		Environment=TS_LOGS_DIR=/run/tailscale
+	EOF
+	# The first try comes before the network is up, and the default wait after it is 30 seconds
+	addFile /etc/systemd/timesyncd.conf.d/hi-pi.conf <<-'EOF'
+		[Time]
+		ConnectionRetrySec=5
 	EOF
 	# The time is noted at every NTP check, and NTP sets it again after a power cut
 	addFile /etc/systemd/system/var-lib-systemd-timesync.mount <<-'EOF'
