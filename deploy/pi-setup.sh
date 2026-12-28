@@ -112,6 +112,32 @@ allowMusicSync() {
 	chmod 440 /etc/sudoers.d/020_hi-pi-music
 }
 
+installAirplay() {
+	for program in nqptp shairport-sync; do
+		record "file /usr/local/bin/$program"
+		install -m 755 "/tmp/$program" "/usr/local/bin/$program" || _error "could not install $program"
+	done
+	# AirPlay 2 needs its timing service on ports that normal programs cannot open
+	addFile /etc/systemd/system/nqptp.service <<-'EOF'
+		[Unit]
+		Description=AirPlay timing
+		After=network.target
+
+		[Service]
+		ExecStart=/usr/local/bin/nqptp
+		DynamicUser=yes
+		LimitRTPRIO=6
+		AmbientCapabilities=CAP_NET_BIND_SERVICE
+		Restart=always
+
+		[Install]
+		WantedBy=multi-user.target
+	EOF
+	systemctl daemon-reload
+	systemctl enable nqptp.service
+	systemctl restart nqptp.service
+}
+
 useNetworkd() {
 	mkdir -p /etc/systemd/network /etc/systemd/networkd.conf.d /etc/systemd/resolved.conf.d
 	# Without the client setting, the router sees a new device and gives it another address
@@ -224,6 +250,7 @@ setup() {
 	reduceCardWrites
 	disableUnused
 	useNetworkd
+	installAirplay
 	if [ ! -e "/var/lib/systemd/linger/$player_user" ]; then
 		# Lets the player start at boot, before anyone logs in
 		record "linger $player_user"
@@ -239,7 +266,7 @@ status() {
 	cat "$added_file"
 }
 
-packages="tailscale systemd-resolved mpd alsa-utils rsync libinput10 libxkbcommon0 libgbm1 libegl1 libgles2 libgl1-mesa-dri libfontconfig1 fonts-noto-core fonts-noto-cjk"
+packages="tailscale systemd-resolved mpd alsa-utils rsync libinput10 libxkbcommon0 libgbm1 libegl1 libgles2 libgl1-mesa-dri libfontconfig1 fonts-noto-core fonts-noto-cjk avahi-daemon libavahi-client3 libconfig11 libplist-2.0-4 libpopt0 libsodium23 libsoxr0"
 state_dir=/var/lib/hi-pi-setup
 added_file="$state_dir/added"
 player_user="${SUDO_USER:-}"

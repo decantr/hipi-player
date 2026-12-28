@@ -8,7 +8,10 @@ _error() {
 
 runSetup() {
 	scp -q deploy/pi-setup.sh "$host:/tmp/hi-pi-setup.sh" || _error "could not copy the setup script"
-	ssh -t "$host" "sudo sh /tmp/hi-pi-setup.sh $1; rm /tmp/hi-pi-setup.sh"
+	if [ "$1" = setup ]; then
+		scp -q target/airplay/nqptp target/airplay/shairport-sync "$host:/tmp/" || _error "could not copy the AirPlay programs"
+	fi
+	ssh -t "$host" "sudo sh /tmp/hi-pi-setup.sh $1; rm -f /tmp/hi-pi-setup.sh /tmp/nqptp /tmp/shairport-sync"
 }
 
 deploy() {
