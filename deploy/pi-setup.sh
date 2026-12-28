@@ -119,16 +119,28 @@ reduceCardWrites() {
 		[Main]
 		Mechanism=zram
 	EOF
-	mkdir -p /etc/systemd/system/tailscaled.service.d /etc/systemd/timesyncd.conf.d
+	mkdir -p /etc/systemd/system/tailscaled.service.d
 	addFile /etc/systemd/system/tailscaled.service.d/hi-pi.conf <<-'EOF'
 		[Service]
 		Environment=TS_LOGS_DIR=/run/tailscale
 	EOF
-	addFile /etc/systemd/timesyncd.conf.d/hi-pi.conf <<-'EOF'
-		[Time]
-		SaveIntervalSec=1h
+	# The time is noted at every NTP check, and NTP sets it again after a power cut
+	addFile /etc/systemd/system/var-lib-systemd-timesync.mount <<-'EOF'
+		[Unit]
+		Description=Saved clock time in memory
+		Before=systemd-timesyncd.service
+
+		[Mount]
+		What=tmpfs
+		Where=/var/lib/systemd/timesync
+		Type=tmpfs
+		Options=size=64k,mode=0755,nosuid,nodev,noexec
+
+		[Install]
+		WantedBy=systemd-timesyncd.service
 	EOF
 	systemctl daemon-reload
+	systemctl enable --now var-lib-systemd-timesync.mount
 	systemctl restart tailscaled systemd-timesyncd
 	maskUnits apt-daily.timer apt-daily-upgrade.timer man-db.timer dpkg-db-backup.timer logrotate.timer
 }
