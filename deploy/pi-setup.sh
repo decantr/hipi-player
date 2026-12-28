@@ -133,6 +133,13 @@ installAirplay() {
 		[Install]
 		WantedBy=multi-user.target
 	EOF
+	# Without this limit the sound threads of the receiver wait behind other programs
+	limit_dir="/etc/systemd/system/user@$player_uid.service.d"
+	mkdir -p "$limit_dir"
+	addFile "$limit_dir/hi-pi.conf" <<-'EOF'
+		[Service]
+		LimitRTPRIO=5
+	EOF
 	systemctl daemon-reload
 	systemctl enable nqptp.service
 	systemctl restart nqptp.service
