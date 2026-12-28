@@ -206,6 +206,13 @@ useNetworkd() {
 		NetworkManager-wait-online.service wpa_supplicant.service
 }
 
+keepNetworkName() {
+	# With IPv6, Avahi can see its own name as taken after the cable is replugged, and rename the Pi
+	record "no IPv6 in /etc/avahi/avahi-daemon.conf"
+	sed -i 's/^#*use-ipv6=.*/use-ipv6=no/' /etc/avahi/avahi-daemon.conf
+	systemctl restart avahi-daemon.service
+}
+
 reduceCardWrites() {
 	# A power cut during a write can damage the SD card, so swap stays in memory
 	mkdir -p /etc/rpi/swap.conf.d
@@ -289,6 +296,7 @@ setup() {
 	reduceCardWrites
 	disableUnused
 	useNetworkd
+	keepNetworkName
 	installAirplay
 	addPlayerService
 	if [ ! -e "/var/lib/systemd/linger/$player_user" ]; then
