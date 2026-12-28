@@ -38,6 +38,6 @@ result=$?
 exec 3>&-
 wait "$holder"
 grep -q '^locked' "$work/log" || _error "the music drive may still be unlocked, restart the Pi: $(cat "$work/log")"
-ssh "$host" 'touch "/run/user/$(id -u)/hi-pi/rescan"' || _error "the songs were copied, but the scan did not start. Press Scan on the screen"
+ssh "$host" 'touch /run/hi-pi/rescan' || _error "the songs were copied, but the scan did not start. Press Scan on the screen"
 [ "$result" -eq 0 ] || _error "some songs were not copied, see the messages above"
 _info "done, the drive is locked again and the player is scanning"

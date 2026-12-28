@@ -105,17 +105,49 @@ allowMusicSync() {
 		timeout 12h cat >/dev/null
 	EOF
 	chmod 755 /usr/local/sbin/hi-pi-music
-	rule="$player_user ALL=(root) NOPASSWD: /usr/local/sbin/hi-pi-music \"\""
+	addSudoRule 020_hi-pi-music '/usr/local/sbin/hi-pi-music ""'
+}
+
+addSudoRule() {
+	rule="$player_user ALL=(root) NOPASSWD: $2"
 	# A mistake in this folder would stop sudo from working at all
-	echo "$rule" | visudo -cqf - || _error "the sudo rule for music-sync is not valid"
-	echo "$rule" | addFile /etc/sudoers.d/020_hi-pi-music
-	chmod 440 /etc/sudoers.d/020_hi-pi-music
+	echo "$rule" | visudo -cqf - || _error "the sudo rule $1 is not valid"
+	echo "$rule" | addFile "/etc/sudoers.d/$1"
+	chmod 440 "/etc/sudoers.d/$1"
+}
+
+addPlayerService() {
+	player_home=$(getent passwd "$player_user" | cut -d: -f6)
+	# A service of the login account starts seconds later, because it waits for the login system
+	addFile /etc/systemd/system/hi-pi.service <<-EOF
+		[Unit]
+		Description=hi-pi touch player
+		StartLimitIntervalSec=0
+		ConditionPathExists=$player_home/hi-pi/hi-pi
+
+		[Service]
+		User=$player_user
+		WorkingDirectory=$player_home/hi-pi
+		ExecStart=$player_home/hi-pi/hi-pi config.toml
+		RuntimeDirectory=hi-pi
+		Environment=SLINT_SCALE_FACTOR=2
+		Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$player_uid/bus
+		LimitRTPRIO=5
+		Restart=always
+		RestartSec=5
+
+		[Install]
+		WantedBy=multi-user.target
+	EOF
+	addSudoRule 030_hi-pi-restart '/usr/bin/systemctl restart hi-pi.service'
+	systemctl daemon-reload
+	systemctl enable hi-pi.service
 }
 
 installAirplay() {
 	for program in nqptp shairport-sync; do
 		record "file /usr/local/bin/$program"
-		install -m 755 "/tmp/$program" "/usr/local/bin/$program" || _error "could not install $program"
+		install -m 755 "$(dirname "$0")/$program" "/usr/local/bin/$program" || _error "could not install $program"
 	done
 	# AirPlay 2 needs its timing service on ports that normal programs cannot open
 	addFile /etc/systemd/system/nqptp.service <<-'EOF'
@@ -132,13 +164,6 @@ installAirplay() {
 
 		[Install]
 		WantedBy=multi-user.target
-	EOF
-	# Without this limit the sound threads of the receiver wait behind other programs
-	limit_dir="/etc/systemd/system/user@$player_uid.service.d"
-	mkdir -p "$limit_dir"
-	addFile "$limit_dir/hi-pi.conf" <<-'EOF'
-		[Service]
-		LimitRTPRIO=5
 	EOF
 	systemctl daemon-reload
 	systemctl enable nqptp.service
@@ -241,6 +266,10 @@ lockBoot() {
 		record "read-only /boot/firmware"
 		sed -i -E 's|^([^#]+[[:space:]]/boot/firmware[[:space:]]+vfat[[:space:]]+[^[:space:]]+)|\1,ro|' /etc/fstab
 	fi
+	if grep -qE '^[^#]+[[:space:]]/boot/firmware[[:space:]].*[[:space:]]2[[:space:]]*$' /etc/fstab; then
+		record "no start check of /boot/firmware"
+		sed -i -E 's|^([^#]+[[:space:]]/boot/firmware[[:space:]].*[[:space:]])2[[:space:]]*$|\10|' /etc/fstab
+	fi
 	sync
 	mount -o remount,ro /boot/firmware || _error "could not lock /boot/firmware"
 }
@@ -258,8 +287,9 @@ setup() {
 	disableUnused
 	useNetworkd
 	installAirplay
+	addPlayerService
 	if [ ! -e "/var/lib/systemd/linger/$player_user" ]; then
-		# Lets the player start at boot, before anyone logs in
+		# The player tells the AirPlay receiver to stop through the message bus of this account
 		record "linger $player_user"
 		loginctl enable-linger "$player_user"
 	fi

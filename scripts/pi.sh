@@ -7,20 +7,21 @@ _error() {
 }
 
 runSetup() {
-	scp -q deploy/pi-setup.sh "$host:/tmp/hi-pi-setup.sh" || _error "could not copy the setup script"
+	# The AirPlay receiver keeps its own folder in /tmp under the name of its program
+	ssh "$host" 'rm -rf /tmp/hi-pi-setup && mkdir /tmp/hi-pi-setup' || _error "could not prepare the Pi"
+	scp -q deploy/pi-setup.sh "$host:/tmp/hi-pi-setup/" || _error "could not copy the setup script"
 	if [ "$1" = setup ]; then
-		scp -q target/airplay/nqptp target/airplay/shairport-sync "$host:/tmp/" || _error "could not copy the AirPlay programs"
+		scp -q target/airplay/nqptp target/airplay/shairport-sync "$host:/tmp/hi-pi-setup/" || _error "could not copy the AirPlay programs"
 	fi
-	ssh -t "$host" "sudo sh /tmp/hi-pi-setup.sh $1; rm -f /tmp/hi-pi-setup.sh /tmp/nqptp /tmp/shairport-sync"
+	ssh -t "$host" "sudo sh /tmp/hi-pi-setup/pi-setup.sh $1; rm -r /tmp/hi-pi-setup"
 }
 
 deploy() {
-	ssh "$host" 'command -v mpd >/dev/null && mkdir -p hi-pi .config/systemd/user' \
+	ssh "$host" '[ -e /etc/systemd/system/hi-pi.service ] && mkdir -p hi-pi' \
 		|| _error "run make pi-setup first"
 	rsync -a target/pi/release/hi-pi "$host:hi-pi/" || _error "could not copy the player"
 	rsync -a --ignore-existing config.example.toml "$host:hi-pi/config.toml" || _error "could not copy the config"
-	rsync -a deploy/hi-pi.service "$host:.config/systemd/user/" || _error "could not copy the service"
-	ssh "$host" 'sync && systemctl --user daemon-reload && systemctl --user enable -q hi-pi && systemctl --user restart hi-pi && sleep 3 && systemctl --user --no-pager -n 5 status hi-pi'
+	ssh "$host" 'sync && sudo -n systemctl restart hi-pi.service && sleep 3 && systemctl --no-pager -n 5 status hi-pi'
 }
 
 host="$1"
@@ -30,6 +31,6 @@ case "$2" in
 	setup | status) runSetup "$2" ;;
 	tailscale) ssh -t "$host" 'sudo tailscale up' ;;
 	deploy) deploy ;;
-	logs) ssh "$host" 'journalctl _SYSTEMD_USER_UNIT=hi-pi.service -n 50 --no-pager' ;;
+	logs) ssh "$host" 'journalctl -u hi-pi -n 50 --no-pager' ;;
 	*) _error "usage: pi.sh <user@host> setup|status|tailscale|deploy|logs" ;;
 esac
