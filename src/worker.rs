@@ -1,4 +1,4 @@
-use crate::airplay::{hasConnection, AirPlay};
+use crate::airplay::AirPlay;
 use crate::config::{Config, Dac};
 use crate::dac::{chooseCard, listCards, setLevel, Card, DEFAULT_LEVEL};
 use crate::mpd::{getField, musicDir, quote, stateFile, Error, Fields, Output, Server};
@@ -364,7 +364,7 @@ impl<P: Fn(Update)> Worker<P> {
 			dac: self.current.as_ref().map(|card| card.name.clone()).unwrap_or_default(),
 			sources: self.available.join(", "),
 			has_network: hasNetwork(),
-			has_airplay: self.airplay.is_some() && hasConnection(),
+			has_airplay: self.airplay.as_ref().is_some_and(AirPlay::isConnected),
 		};
 		if self.status.as_ref() != Some(&status) {
 			self.status = Some(status.clone());
@@ -407,7 +407,10 @@ impl<P: Fn(Update)> Worker<P> {
 	}
 
 	fn stopAirPlay(&mut self) {
-		if self.airplay.as_ref().is_some_and(|airplay| airplay.session.isShown()) {
+		let Some(airplay) = self.airplay.as_mut().filter(|airplay| airplay.session.isShown()) else {
+			return;
+		};
+		if !airplay.dropSession(&self.asound) {
 			self.airplay = None;
 			self.airplay_started = None;
 		}

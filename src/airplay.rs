@@ -1,4 +1,4 @@
-use crate::mpd::{quote, Client};
+use crate::mpd::{getField, quote, Client, Error};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
@@ -9,7 +9,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 const RELEASE_LIMIT: Duration = Duration::from_secs(2);
 const PAUSED_LIMIT: Duration = Duration::from_secs(5 * 60);
-const PORT: u16 = 7000;
+// The remote control threads have other names, and a phone keeps those open without playing
+const AUDIO_THREADS: [&str; 3] = ["ap2_ptp_", "ap2_ntp_", "rtsp_1_"];
 const PAUSE_ARGUMENT: &str = "--pause-music";
 
 struct Item {
@@ -19,8 +20,7 @@ struct Item {
 
 #[derive(Default)]
 pub struct Session {
-	is_active: bool,
-	ended_at: Option<Instant>,
+	paused_at: Option<Instant>,
 	pub is_playing: bool,
 	pub title: String,
 	pub artist: String,
@@ -34,7 +34,10 @@ pub struct Session {
 
 impl Session {
 	pub fn isShown(&self) -> bool {
-		self.is_active || self.ended_at.is_some_and(|ended_at| ended_at.elapsed() < PAUSED_LIMIT)
+		self.is_playing
+			|| self
+				.paused_at
+				.is_some_and(|paused_at| paused_at.elapsed() < PAUSED_LIMIT)
 	}
 
 	pub fn elapsed(&self) -> f64 {
@@ -52,7 +55,15 @@ impl Session {
 
 	fn setPlaying(&mut self, is_playing: bool) {
 		self.setPosition(self.elapsed());
+		if self.is_playing && !is_playing {
+			self.paused_at = Some(Instant::now());
+		}
 		self.is_playing = is_playing;
+	}
+
+	fn end(&mut self) {
+		self.setPlaying(false);
+		self.paused_at = None;
 	}
 
 	fn setCover(&mut self, cover: Vec<u8>) {
@@ -66,16 +77,8 @@ impl Session {
 	fn apply(&mut self, item: Item) {
 		let text = || String::from_utf8_lossy(&item.data).trim().to_string();
 		match item.code.as_str() {
-			"abeg" | "pbeg" | "prsm" => {
-				self.is_active = true;
-				self.setPlaying(true);
-			}
-			"paus" | "pend" => self.setPlaying(false),
-			"aend" => {
-				self.setPlaying(false);
-				self.is_active = false;
-				self.ended_at = Some(Instant::now());
-			}
+			"abeg" | "pbeg" | "prsm" => self.setPlaying(true),
+			"paus" | "pend" | "aend" => self.setPlaying(false),
 			"clip" if item.data != self.client => {
 				self.client = item.data;
 				self.title.clear();
@@ -146,6 +149,31 @@ impl AirPlay {
 		}
 	}
 
+	pub fn isConnected(&self) -> bool {
+		let Ok(threads) = fs::read_dir(format!("/proc/{}/task", self.child.id())) else {
+			return false;
+		};
+		threads
+			.flatten()
+			.any(|thread| fs::read_to_string(thread.path().join("comm")).is_ok_and(|name| isAudioThread(&name)))
+	}
+
+	// A receiver that restarts often disappears from the AirPlay list of a phone
+	pub fn dropSession(&mut self, asound: &Path) -> bool {
+		let is_dropped = Command::new("busctl")
+			.args(["--user", "--timeout=2", "call", "org.gnome.ShairportSync"])
+			.args(["/org/gnome/ShairportSync", "org.gnome.ShairportSync", "DropSession"])
+			.stdout(Stdio::null())
+			.status()
+			.is_ok_and(|status| status.success());
+		if !is_dropped || !waitForRelease(asound) {
+			return false;
+		}
+		self.update();
+		self.session.end();
+		true
+	}
+
 	pub fn takeNewCover(&mut self) -> bool {
 		std::mem::take(&mut self.session.has_new_cover)
 	}
@@ -176,30 +204,35 @@ pub fn isPauseCommand(argument: Option<&str>) -> bool {
 
 // Shairport Sync runs this before it plays, and waits for it, because only one program can use a DAC
 pub fn pauseMusic(port: u16, asound: &Path) {
-	let paused = Client::connect(port).and_then(|mut client| client.run(&["pause", "1"]));
-	if let Err(error) = paused {
-		eprintln!("!! could not pause the music for AirPlay: {error}");
-		return;
+	match pauseMpd(port) {
+		Ok(true) => {
+			waitForRelease(asound);
+		}
+		Ok(false) => {}
+		Err(error) => eprintln!("!! could not pause the music for AirPlay: {error}"),
 	}
+}
+
+fn pauseMpd(port: u16) -> Result<bool, Error> {
+	let mut client = Client::connect(port)?;
+	let is_playing = getField(&client.run(&["status"])?, "state") == Some("play");
+	client.run(&["pause", "1"])?;
+	Ok(is_playing)
+}
+
+fn waitForRelease(asound: &Path) -> bool {
 	let deadline = Instant::now() + RELEASE_LIMIT;
-	while isInUse(asound) && Instant::now() < deadline {
+	while isInUse(asound) {
+		if Instant::now() > deadline {
+			return false;
+		}
 		thread::sleep(Duration::from_millis(50));
 	}
+	true
 }
 
-// Shairport Sync reports a disconnect for its remote control connections too, so count the real ones
-pub fn hasConnection() -> bool {
-	["/proc/net/tcp", "/proc/net/tcp6"]
-		.iter()
-		.any(|path| fs::read_to_string(path).is_ok_and(|sockets| hasEstablished(&sockets, PORT)))
-}
-
-fn hasEstablished(sockets: &str, port: u16) -> bool {
-	let port = format!(":{port:04X}");
-	sockets.lines().any(|socket| {
-		let mut fields = socket.split_whitespace().skip(1);
-		fields.next().is_some_and(|local| local.ends_with(&port)) && fields.nth(1) == Some("01")
-	})
+fn isAudioThread(name: &str) -> bool {
+	AUDIO_THREADS.iter().any(|audio_thread| name.starts_with(audio_thread))
 }
 
 fn isInUse(asound: &Path) -> bool {
@@ -211,8 +244,9 @@ fn isInUse(asound: &Path) -> bool {
 
 fn buildConfig(name: &str, card_id: &str, pause_command: &str) -> String {
 	format!(
-		"general = {{\n\tname = {};\n\toutput_backend = \"alsa\";\n\tignore_volume_control = \"yes\";\n\tdbus_service_bus = \"session\";\n\tmpris_service_bus = \"session\";\n}};\n\nsessioncontrol = {{\n\trun_this_before_entering_active_state = {};\n\twait_for_completion = \"yes\";\n}};\n\nalsa = {{\n\toutput_device = {};\n}};\n\nmetadata = {{\n\tenabled = \"yes\";\n\tinclude_cover_art = \"yes\";\n\tcover_art_cache_directory = \"\";\n\tpipe_name = \"/dev/stdout\";\n}};\n",
+		"general = {{\n\tname = {};\n\toutput_backend = \"alsa\";\n\tignore_volume_control = \"yes\";\n\tdbus_service_bus = \"session\";\n\tmpris_service_bus = \"session\";\n}};\n\nsessioncontrol = {{\n\trun_this_before_entering_active_state = {};\n\trun_this_before_play_begins = {};\n\twait_for_completion = \"yes\";\n}};\n\nalsa = {{\n\toutput_device = {};\n}};\n\nmetadata = {{\n\tenabled = \"yes\";\n\tinclude_cover_art = \"yes\";\n\tcover_art_cache_directory = \"\";\n\tpipe_name = \"/dev/stdout\";\n}};\n",
 		quote(name),
+		quote(pause_command),
 		quote(pause_command),
 		quote(&format!("hw:{card_id}")),
 	)
@@ -325,26 +359,24 @@ mod tests {
 		] {
 			session.apply(item(code, data));
 		}
-		assert!(session.isShown() && !session.is_active && !session.is_playing);
-		session.ended_at = Instant::now().checked_sub(PAUSED_LIMIT);
+		assert!(session.isShown() && !session.is_playing);
+		session.paused_at = Instant::now().checked_sub(PAUSED_LIMIT);
 		assert!(!session.isShown());
 		assert_eq!((session.title.as_str(), session.duration), ("Song", 10.0));
 		session.apply(item("clip", b"10.0.0.2"));
 		session.apply(item("abeg", b""));
-		assert!(session.is_active && session.is_playing && session.title == "Song");
+		assert!(session.isShown() && session.is_playing && session.title == "Song");
+		session.end();
+		session.apply(item("pend", b""));
+		assert!(!session.isShown(), "a dropped session should not come back by itself");
 		session.apply(item("clip", b"10.0.0.3"));
 		assert!(session.title.is_empty() && session.cover.is_empty() && session.has_new_cover);
 	}
 
 	#[test]
-	fn findsConnectionsToTheReceiver() {
-		let sockets =
-			|state: &str, port: &str| {
-				format!("  sl  local_address rem_address   st\n   0: 0100000A:{port} 0200000A:C1CB {state} 00000000:00000000")
-			};
-		assert!(hasEstablished(&sockets("01", "1B58"), PORT));
-		assert!(!hasEstablished(&sockets("0A", "1B58"), PORT), "listening only");
-		assert!(!hasEstablished(&sockets("01", "0016"), PORT));
+	fn countsOnlyAudioConnections() {
+		assert!(isAudioThread("ap2_ptp_3\n"));
+		assert!(!isAudioThread("ap2_rc_2\n") && !isAudioThread("listener\n"));
 	}
 
 	#[test]
