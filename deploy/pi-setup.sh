@@ -124,6 +124,9 @@ addPlayerService() {
 		Description=hi-pi touch player
 		StartLimitIntervalSec=0
 		ConditionPathExists=$player_home/hi-pi/hi-pi
+		# Before the graphics driver is ready, Slint uses the wrong screen size and renderer
+		Wants=dev-dri-renderD128.device
+		After=dev-dri-renderD128.device
 
 		[Service]
 		User=$player_user
