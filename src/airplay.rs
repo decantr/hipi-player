@@ -8,6 +8,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 const RELEASE_LIMIT: Duration = Duration::from_secs(2);
+// Spotify adds this to the artist of a song that has a music video
+const VIDEO_LABEL: &str = " • Video Available";
 const PAUSED_LIMIT: Duration = Duration::from_secs(5 * 60);
 // The remote control threads have other names, and a phone keeps those open without playing
 const AUDIO_THREADS: [&str; 3] = ["ap2_ptp_", "ap2_ntp_", "rtsp_1_"];
@@ -93,7 +95,7 @@ impl Session {
 					self.setPosition(0.0);
 				}
 			}
-			"asar" => self.artist = text(),
+			"asar" => self.artist = text().trim_end_matches(VIDEO_LABEL).to_string(),
 			"astm" => {
 				if let Ok(bytes) = item.data.try_into() {
 					self.duration = f64::from(u32::from_be_bytes(bytes)) / 1000.0;
@@ -371,6 +373,15 @@ mod tests {
 		assert!(!session.isShown(), "a dropped session should not come back by itself");
 		session.apply(item("clip", b"10.0.0.3"));
 		assert!(session.title.is_empty() && session.cover.is_empty() && session.has_new_cover);
+	}
+
+	#[test]
+	fn removesTheVideoLabelFromTheArtist() {
+		let mut session = Session::default();
+		for artist in ["Foreigner • Video Available", "Foreigner"] {
+			session.apply(item("asar", artist.as_bytes()));
+			assert_eq!(session.artist, "Foreigner");
+		}
 	}
 
 	#[test]
