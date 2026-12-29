@@ -1,4 +1,4 @@
-import { Theme, IconButton, TextButton, TabButton, Tile, Header } from "theme.slint";
+import { Theme, Spinner, IconButton, TextButton, TabButton, Tile, Header } from "theme.slint";
 
 export enum MusicKind { all, unsorted, genre, artist, album }
 export enum MusicTab { genres, artists, albums }
@@ -147,6 +147,39 @@ component MusicList {
 	}
 }
 
+component EmptyList {
+	in property <bool> is-scanning;
+	in property <string> text;
+
+	VerticalLayout {
+		alignment: center;
+		spacing: 14px;
+
+		HorizontalLayout {
+			alignment: center;
+
+			if root.is-scanning: Spinner {
+				width: 64px;
+				height: 64px;
+			}
+
+			if !root.is-scanning: Image {
+				width: 64px;
+				height: 64px;
+				source: @image-url("icons/library.svg");
+				colorize: Theme.pressed;
+			}
+		}
+
+		Text {
+			text: root.is-scanning ? "Scanning for music" : root.text;
+			color: Theme.muted;
+			font-size: 17px;
+			horizontal-alignment: center;
+		}
+	}
+}
+
 component MusicPage {
 	in property <[MusicItem]> genres;
 	in property <[MusicItem]> artists;
@@ -245,10 +278,11 @@ component MusicPage {
 				play(item) => { root.play-music(item); }
 			}
 
-			if (root.tab == MusicTab.artists && root.artists.length == 0) || (root.tab == MusicTab.albums && root.albums.length == 0): Text {
-				text: root.tab == MusicTab.albums ? "No songs have an album tag" : "No artists found";
-				color: Theme.muted;
-				font-size: 17px;
+			if root.genres.length == 0 || (root.tab == MusicTab.artists && root.artists.length == 0) || (root.tab == MusicTab.albums && root.albums.length == 0): EmptyList {
+				width: 100%;
+				height: 100%;
+				is-scanning: root.is-scanning;
+				text: root.genres.length == 0 ? "No music found" : root.tab == MusicTab.albums ? "No songs have an album tag" : "No artists found";
 			}
 		}
 

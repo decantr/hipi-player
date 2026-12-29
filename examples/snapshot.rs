@@ -5,7 +5,7 @@ use std::time::Duration;
 
 slint::include_modules!();
 
-const PAGES: [(Page, MusicTab, &str); 7] = [
+const PAGES: [(Page, MusicTab, &str); 9] = [
 	(Page::Music, MusicTab::Genres, "genres"),
 	(Page::Music, MusicTab::Artists, "artists"),
 	(Page::Music, MusicTab::Albums, "albums"),
@@ -13,6 +13,8 @@ const PAGES: [(Page, MusicTab, &str); 7] = [
 	(Page::Playing, MusicTab::Genres, "airplay"),
 	(Page::Upcoming, MusicTab::Genres, "upcoming"),
 	(Page::Settings, MusicTab::Genres, "settings"),
+	(Page::Music, MusicTab::Genres, "scanning"),
+	(Page::Music, MusicTab::Genres, "empty"),
 ];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -140,6 +142,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 				app.set_has_tailscale(*name != "settings");
 				app.set_page(*page);
 				app.set_tab(*tab);
+				if matches!(*name, "scanning" | "empty") {
+					app.set_genres(ModelRc::default());
+					app.set_has_song(false);
+					app.set_is_scanning(*name == "scanning");
+				}
 				if *page == Page::Settings {
 					app.set_switching_to("PS100".into());
 				}
