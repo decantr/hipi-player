@@ -72,10 +72,6 @@ component StatusBar inherits Rectangle {
 		spacing: 18px;
 
 		StatusText {
-			text: root.clock;
-		}
-
-		StatusText {
 			text: root.uptime;
 			horizontal-stretch: 1;
 		}
@@ -101,6 +97,10 @@ component StatusBar inherits Rectangle {
 		StatusIcon {
 			icon: @image-url("icons/network.svg");
 			is-off: !root.has-network;
+		}
+
+		StatusText {
+			text: root.clock;
 		}
 	}
 }
