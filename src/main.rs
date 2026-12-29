@@ -172,7 +172,7 @@ fn showUpdate(app: &App, update: Update, cover: Option<cover::Pixels>) {
 			app.set_clock(status.clock.into());
 			app.set_uptime(status.uptime.into());
 			app.set_dac_name(status.dac.into());
-			app.set_source_names(status.sources.into());
+			app.set_has_source(status.has_source);
 			app.set_has_network(status.has_network);
 			app.set_has_airplay(status.has_airplay);
 			app.set_has_tailscale(status.has_tailscale);

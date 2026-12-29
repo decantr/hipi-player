@@ -58,7 +58,7 @@ component StatusBar inherits Rectangle {
 	in property <string> clock;
 	in property <string> uptime;
 	in property <string> dac-name;
-	in property <string> source-names;
+	in property <bool> has-source;
 	in property <bool> has-network;
 	in property <bool> has-airplay;
 	in property <bool> has-tailscale;
@@ -88,8 +88,9 @@ component StatusBar inherits Rectangle {
 			text: root.dac-name;
 		}
 
-		StatusText {
-			text: root.source-names;
+		StatusIcon {
+			icon: @image-url("icons/usb.svg");
+			is-off: !root.has-source;
 		}
 
 		StatusIcon {
@@ -598,7 +599,7 @@ export component App inherits Window {
 	in property <string> clock;
 	in property <string> uptime;
 	in property <string> dac-name;
-	in property <string> source-names;
+	in property <bool> has-source;
 	in property <bool> has-network;
 	in property <bool> has-airplay;
 	in property <bool> has-tailscale;
@@ -731,7 +732,7 @@ export component App inherits Window {
 				clock: root.clock;
 				uptime: root.uptime;
 				dac-name: root.dac-name;
-				source-names: root.source-names;
+				has-source: root.has-source;
 				has-network: root.has-network;
 				has-airplay: root.has-airplay;
 				has-tailscale: root.has-tailscale;
