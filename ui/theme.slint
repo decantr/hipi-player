@@ -25,6 +25,7 @@ export component IconButton {
 	in property <image> icon;
 	in property <length> icon-size: 28px;
 	in property <bool> is-primary;
+	in property <bool> is-active;
 	in property <bool> enabled: true;
 	callback clicked;
 
@@ -43,7 +44,7 @@ export component IconButton {
 		width: root.icon-size;
 		height: root.icon-size;
 		source: root.icon;
-		colorize: root.is-primary && !touch.pressed ? Theme.background : Theme.text;
+		colorize: root.is-primary && !touch.pressed ? Theme.background : root.is-active ? Theme.accent : Theme.text;
 	}
 
 	touch := TouchArea {

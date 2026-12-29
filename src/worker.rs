@@ -25,11 +25,13 @@ const DROPOUT_LIMIT: Duration = Duration::from_secs(8);
 const NETWORK_SCAN_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const MAX_RESUME_TRIES: u32 = 10;
 const UPCOMING_LIMIT: usize = 50;
+const FAVOURITES: &str = "Favourites.m3u";
 const AIRPLAY_RETRY: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Selection {
 	All,
+	Favourites,
 	Unsorted,
 	Genre(String),
 	Artist(String),
@@ -40,6 +42,7 @@ impl Selection {
 	pub fn title(&self) -> &str {
 		match self {
 			Selection::All => "All Music",
+			Selection::Favourites => "Favourites",
 			Selection::Unsorted => "Unsorted",
 			Selection::Artist(name) if name.is_empty() => "Unknown Artist",
 			Selection::Genre(name) | Selection::Artist(name) => name,
@@ -68,6 +71,7 @@ pub struct Playing {
 	pub artist: String,
 	pub selection: Option<Selection>,
 	pub is_airplay: bool,
+	pub is_favourite: bool,
 	pub is_playing: bool,
 	pub elapsed: u32,
 	pub duration: u32,
@@ -94,6 +98,7 @@ pub enum Request {
 	Play(Selection),
 	PlaySong(String),
 	TogglePlay,
+	ToggleFavourite,
 	Next,
 	Previous,
 	StopAirPlay,
@@ -144,6 +149,7 @@ pub struct Worker<P: Fn(Update)> {
 	is_updating: bool,
 	last_scan: Instant,
 	library: Option<Library>,
+	favourites: Vec<String>,
 	needs_cover: bool,
 	queue_position: Option<(usize, usize)>,
 	skip_to: Option<usize>,
@@ -162,6 +168,7 @@ pub struct Worker<P: Fn(Update)> {
 impl<P: Fn(Update)> Worker<P> {
 	pub fn new(config: Config, asound: PathBuf, port: u16, outputFor: fn(&Card) -> Output, publish: P) -> Self {
 		let picked = readSetting(&config.data_dir, "dac");
+		let favourites = readPlaylist(&readSetting(&playlistDir(&config.data_dir), FAVOURITES).unwrap_or_default());
 		// systemd gives a folder in memory, so playing music never writes to the SD card
 		let run_dir = std::env::var_os("RUNTIME_DIRECTORY").map_or(config.data_dir.clone(), PathBuf::from);
 		Worker {
@@ -184,6 +191,7 @@ impl<P: Fn(Update)> Worker<P> {
 			is_updating: false,
 			last_scan: Instant::now(),
 			library: None,
+			favourites,
 			needs_cover: false,
 			queue_position: None,
 			skip_to: None,
@@ -637,11 +645,15 @@ impl<P: Fn(Update)> Worker<P> {
 				artist: session.artist.clone(),
 				selection: None,
 				is_airplay: true,
+				is_favourite: false,
 				is_playing: session.is_playing,
 				elapsed: session.elapsed() as u32,
 				duration: session.duration as u32,
 			},
-			None => self.playing.clone(),
+			None => Playing {
+				is_favourite: self.favourites.contains(&self.playing.file),
+				..self.playing.clone()
+			},
 		};
 		if shown != self.shown {
 			self.shown = shown.clone();
@@ -704,6 +716,7 @@ impl<P: Fn(Update)> Worker<P> {
 				(self.publish)(Update::Switching(None));
 			}
 			Request::Rescan => self.startUpdate()?,
+			Request::ToggleFavourite => self.toggleFavourite()?,
 			Request::PlaySong(_)
 			| Request::TogglePlay
 			| Request::Next
@@ -712,6 +725,42 @@ impl<P: Fn(Update)> Worker<P> {
 			| Request::Quit => {}
 		}
 		Ok(())
+	}
+
+	fn toggleFavourite(&mut self) -> Result<(), Error> {
+		let file = &self.playing.file;
+		if self.shown.is_airplay || file.is_empty() {
+			return Ok(());
+		}
+		let mut favourites = self.favourites.clone();
+		match favourites.iter().position(|favourite| favourite == file) {
+			Some(index) => {
+				favourites.remove(index);
+			}
+			None => favourites.push(file.clone()),
+		}
+		let folder = playlistDir(&self.config.data_dir);
+		fs::create_dir_all(&folder)?;
+		saveSetting(&folder, FAVOURITES, &favourites.join("\n"))?;
+		self.favourites = favourites;
+		self.publishGenres();
+		self.publishPlaying()
+	}
+
+	fn listFavourites(&self) -> Vec<String> {
+		let isAvailable = |file: &&String| self.available.iter().any(|source| isInSource(file, source));
+		self.favourites.iter().filter(isAvailable).cloned().collect()
+	}
+
+	fn publishGenres(&self) {
+		let Some(library) = &self.library else { return };
+		let mut genres = library.genres.clone();
+		let song_count = self.listFavourites().len() as u32;
+		if song_count > 0 && !genres.is_empty() {
+			let selection = Selection::Favourites;
+			genres.insert(1, Group { selection, song_count });
+		}
+		(self.publish)(Update::Genres(genres));
 	}
 
 	fn skip(&mut self, step: isize) -> Result<(), Error> {
@@ -763,6 +812,7 @@ impl<P: Fn(Update)> Worker<P> {
 				Some(filter) => self.send(&["findadd", &filter]).map(|_| ())?,
 				None => self.send(&["add", "/"]).map(|_| ())?,
 			},
+			Selection::Favourites => self.addFavourites()?,
 			Selection::Unsorted => self.addMatches("genre", "")?,
 			Selection::Genre(name) => self.addMatches("genre", name)?,
 			Selection::Artist(name) => self.addMatches("albumartist", name)?,
@@ -782,6 +832,16 @@ impl<P: Fn(Update)> Worker<P> {
 	fn addMatches(&mut self, tag: &str, value: &str) -> Result<(), Error> {
 		let filter = self.availableFilter(Some(tagFilter(tag, value))).unwrap_or_default();
 		self.send(&["findadd", &filter]).map(|_| ())
+	}
+
+	fn addFavourites(&mut self) -> Result<(), Error> {
+		for file in self.listFavourites() {
+			match self.send(&["add", &file]) {
+				Err(Error::Rejected(message)) => eprintln!("!! skipped a favourite: {message}"),
+				result => result.map(|_| ())?,
+			}
+		}
+		Ok(())
 	}
 
 	fn addAlbum(&mut self, title: &str, artist: &str) -> Result<(), Error> {
@@ -908,8 +968,8 @@ impl<P: Fn(Update)> Worker<P> {
 			return Ok(());
 		}
 		self.library = library;
+		self.publishGenres();
 		if let Some(library) = &self.library {
-			(self.publish)(Update::Genres(library.genres.clone()));
 			(self.publish)(Update::Artists(library.artists.clone()));
 			(self.publish)(Update::Albums(library.albums.clone()));
 		}
@@ -945,6 +1005,17 @@ impl<P: Fn(Update)> Worker<P> {
 		(self.publish)(Update::Cover(cover));
 		Ok(())
 	}
+}
+
+fn playlistDir(data_dir: &Path) -> PathBuf {
+	data_dir.join("playlists")
+}
+
+fn readPlaylist(text: &str) -> Vec<String> {
+	text.lines()
+		.filter(|line| !line.is_empty() && !line.starts_with('#'))
+		.map(str::to_string)
+		.collect()
 }
 
 fn isInSource(file: &str, source: &str) -> bool {
@@ -1135,6 +1206,7 @@ fn readPlaying(status: &Fields, song: &Fields, selection: Option<&Selection>) ->
 		artist: getField(song, "Artist").unwrap_or_default().to_string(),
 		selection: selection.cloned(),
 		is_airplay: false,
+		is_favourite: false,
 		is_playing: getField(status, "state") == Some("play"),
 		elapsed: seconds("elapsed"),
 		duration: seconds("duration"),
@@ -1452,8 +1524,7 @@ done
 			},
 		);
 		let thread = thread::spawn(move || worker.run(received));
-		let hasSongs =
-			|count| move |update: &Update| matches!(update, Update::Genres(genres) if genres[0].song_count == count);
+		let hasSongs = |count| move |update: &Update| matches!(update, Update::Genres(genres) if genres.first().is_some_and(|all| all.song_count == count));
 		harness.waitFor("songs from both", hasSongs(12));
 
 		harness.requests.send(Request::Play(Selection::All)).unwrap();
@@ -1607,6 +1678,31 @@ done
 			"the other songs of the artist",
 			|update| matches!(update, Update::Upcoming(songs) if songs.len() == 2),
 		);
+
+		let favourite = harness.waitForSong("a song to keep", |playing| playing.is_playing);
+		let countFavourites = |update: &Update| match update {
+			Update::Genres(genres) => genres
+				.iter()
+				.find(|genre| genre.selection == Selection::Favourites)
+				.map(|genre| genre.song_count),
+			_ => None,
+		};
+		harness.requests.send(Request::ToggleFavourite).unwrap();
+		harness.waitFor("one favourite", |update| countFavourites(update) == Some(1));
+		harness.waitForSong("a full heart", |playing| {
+			playing.is_favourite && playing.file == favourite.file
+		});
+		let saved = fs::read_to_string(folder.join("data/playlists").join(FAVOURITES)).unwrap();
+		assert_eq!(readPlaylist(&saved), std::slice::from_ref(&favourite.file));
+		harness.requests.send(Request::Play(Selection::Favourites)).unwrap();
+		harness.waitForSong("only the favourite", |playing| {
+			playing.selection == Some(Selection::Favourites) && playing.file == favourite.file && playing.is_playing
+		});
+		harness.requests.send(Request::ToggleFavourite).unwrap();
+		harness.waitFor("no favourites", |update| {
+			matches!(update, Update::Genres(_)) && countFavourites(update).is_none()
+		});
+		harness.waitForSong("an empty heart", |playing| !playing.is_favourite);
 
 		for (selection, title) in [
 			(Selection::Genre("Rock \"n\" Roll".into()), "Quoted"),

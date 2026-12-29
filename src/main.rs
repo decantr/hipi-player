@@ -83,6 +83,7 @@ fn connectCallbacks(app: &App, requests: std::sync::mpsc::Sender<Request>) {
 		}
 	};
 	app.on_toggle_play(sender(|| Request::TogglePlay));
+	app.on_toggle_favourite(sender(|| Request::ToggleFavourite));
 	app.on_next(sender(|| Request::Next));
 	app.on_previous(sender(|| Request::Previous));
 	app.on_stop_airplay(sender(|| Request::StopAirPlay));
@@ -91,6 +92,7 @@ fn connectCallbacks(app: &App, requests: std::sync::mpsc::Sender<Request>) {
 	app.on_play_music(move |item| {
 		let selection = match item.kind {
 			MusicKind::All => Selection::All,
+			MusicKind::Favourites => Selection::Favourites,
 			MusicKind::Unsorted => Selection::Unsorted,
 			MusicKind::Genre => Selection::Genre(item.name.into()),
 			MusicKind::Artist => Selection::Artist(item.name.into()),
@@ -139,6 +141,7 @@ fn showUpdate(app: &App, update: Update, cover: Option<cover::Pixels>) {
 		Update::Playing(playing) => {
 			app.set_has_song(!playing.file.is_empty());
 			app.set_is_airplay(playing.is_airplay);
+			app.set_is_favourite(playing.is_favourite);
 			app.set_song_title(playing.title.into());
 			app.set_song_artist(playing.artist.into());
 			app.set_current_music(playing.selection.as_ref().map(buildMusicItem).unwrap_or_default());
@@ -198,6 +201,7 @@ fn buildGroups(groups: &[Group]) -> ModelRc<MusicItem> {
 fn buildMusicItem(selection: &Selection) -> MusicItem {
 	let (kind, name, artist) = match selection {
 		Selection::All => (MusicKind::All, "", ""),
+		Selection::Favourites => (MusicKind::Favourites, "", ""),
 		Selection::Unsorted => (MusicKind::Unsorted, "", ""),
 		Selection::Genre(name) => (MusicKind::Genre, name.as_str(), ""),
 		Selection::Artist(name) => (MusicKind::Artist, name.as_str(), ""),
@@ -313,6 +317,22 @@ mod tests {
 		screen.tap(570.0, 120.0);
 		assert_eq!(*picked.borrow(), "0");
 		assert!(app.get_page() == Page::Playing);
+	}
+
+	#[test]
+	fn togglesTheFavouriteFromTheHeart() {
+		let screen = Screen::new();
+		let app = &screen.app;
+		let taps = Rc::new(Cell::new(0));
+		let seen = taps.clone();
+		app.on_toggle_favourite(move || seen.set(seen.get() + 1));
+		app.set_song_title("A Much Longer Title That Needs More Than One Line".into());
+		app.set_page(Page::Playing);
+		screen.tap(584.0, 124.0);
+		assert_eq!(taps.get(), 1);
+		app.set_is_airplay(true);
+		screen.tap(584.0, 124.0);
+		assert_eq!(taps.get(), 1, "a song from AirPlay has no heart");
 	}
 
 	#[test]

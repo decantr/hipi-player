@@ -1,6 +1,6 @@
 import { Theme, Spinner, IconButton, TextButton, TabButton, Tile, Header } from "theme.slint";
 
-export enum MusicKind { all, unsorted, genre, artist, album }
+export enum MusicKind { all, favourites, unsorted, genre, artist, album }
 export enum MusicTab { genres, artists, albums }
 export enum Page { music, playing, upcoming, settings }
 
@@ -334,8 +334,10 @@ component PlayingPage {
 	in property <int> duration;
 	in property <bool> is-switching;
 	in property <bool> is-airplay;
+	in property <bool> is-favourite;
 	callback back;
 	callback open-upcoming;
+	callback toggle-favourite;
 	callback toggle-play;
 	callback next;
 	callback previous;
@@ -386,21 +388,42 @@ component PlayingPage {
 				horizontal-stretch: 1;
 				spacing: 6px;
 
-				Text {
-					text: root.song-title;
-					color: Theme.text;
-					font-size: 24px;
-					font-weight: 700;
-					wrap: word-wrap;
-					overflow: elide;
-					max-height: 64px;
-				}
+				HorizontalLayout {
+					spacing: 10px;
 
-				Text {
-					text: root.song-artist;
-					color: Theme.muted;
-					font-size: 18px;
-					overflow: elide;
+					VerticalLayout {
+						horizontal-stretch: 1;
+						alignment: start;
+						spacing: 6px;
+
+						Text {
+							text: root.song-title;
+							color: Theme.text;
+							font-size: 24px;
+							font-weight: 700;
+							wrap: word-wrap;
+							overflow: elide;
+							max-height: 64px;
+						}
+
+						Text {
+							text: root.song-artist;
+							color: Theme.muted;
+							font-size: 18px;
+							overflow: elide;
+						}
+					}
+
+					if !root.is-airplay: VerticalLayout {
+						alignment: start;
+
+						IconButton {
+							icon: root.is-favourite ? @image-url("icons/heart.svg") : @image-url("icons/heart-outline.svg");
+							icon-size: 44px;
+							is-active: root.is-favourite;
+							clicked => { root.toggle-favourite(); }
+						}
+					}
 				}
 
 				Rectangle {
@@ -628,6 +651,7 @@ export component App inherits Window {
 	property <string> spinning-dac;
 	in property <bool> has-song;
 	in property <bool> is-airplay;
+	in property <bool> is-favourite;
 	in property <bool> is-playing;
 	in property <string> song-title;
 	in property <string> song-artist;
@@ -650,6 +674,7 @@ export component App inherits Window {
 	callback play-music(MusicItem);
 	callback play-song(string);
 	callback toggle-play;
+	callback toggle-favourite;
 	callback next;
 	callback previous;
 	callback pick-dac(string);
@@ -809,6 +834,8 @@ export component App inherits Window {
 					song-artist: root.song-artist;
 					collection: root.current-music.title;
 					is-airplay: root.is-airplay;
+					is-favourite: root.is-favourite;
+					toggle-favourite => { root.toggle-favourite(); }
 					stop-airplay => { root.stop-airplay(); }
 					is-switching: root.slow-switch != "";
 					elapsed: root.elapsed;

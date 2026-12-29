@@ -22,6 +22,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let app = App::new()?;
 	let names = [
 		"All Music",
+		"Favourites",
 		"Ambient",
 		"Drum & Bass",
 		"Electronic",
@@ -101,6 +102,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	app.set_dac_name("Fosi".into());
 	app.set_has_song(true);
 	app.set_is_playing(true);
+	app.set_is_favourite(true);
 	app.set_song_title("A Much Longer Title That Needs More Than One Line".into());
 	app.set_song_artist("Low Pass Filter".into());
 	app.set_elapsed(83);
