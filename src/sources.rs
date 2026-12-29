@@ -4,15 +4,19 @@ use std::io;
 use std::os::unix::fs::symlink;
 use std::path::Path;
 
-// An empty folder is a mount point with nothing mounted
-fn isAvailable(path: &Path) -> bool {
-	fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_some())
+fn isAvailable(source: &Source) -> bool {
+	// Reading a share hangs while its computer is off, and hi-pi-share removes the link to it
+	if source.is_network {
+		return fs::symlink_metadata(&source.path).is_ok();
+	}
+	// An empty folder is a mount point with nothing mounted
+	fs::read_dir(&source.path).is_ok_and(|mut entries| entries.next().is_some())
 }
 
 pub fn listAvailable(sources: &[Source]) -> Vec<String> {
 	sources
 		.iter()
-		.filter(|source| isAvailable(&source.path))
+		.filter(|source| isAvailable(source))
 		.map(|source| source.name.clone())
 		.collect()
 }
@@ -42,6 +46,7 @@ mod tests {
 		let sources = ["full", "empty", "missing"].map(|name| Source {
 			name: name.into(),
 			path: folder.join(name),
+			is_network: false,
 		});
 		fs::create_dir_all(folder.join("full")).unwrap();
 		fs::create_dir_all(folder.join("empty")).unwrap();

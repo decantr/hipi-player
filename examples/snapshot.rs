@@ -131,7 +131,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 				app.set_is_airplay(*name == "airplay");
 				app.set_has_airplay(*name == "airplay");
 				app.set_has_network(*name != "settings");
-				app.set_has_source(*name != "settings");
+				app.set_sources(ModelRc::new(VecModel::from_iter([false, true].map(|is_network| {
+					SourceItem {
+						is_network,
+						is_available: *name != "settings" && (*name != "genres" || !is_network),
+					}
+				}))));
 				app.set_has_tailscale(*name != "settings");
 				app.set_page(*page);
 				app.set_tab(*tab);

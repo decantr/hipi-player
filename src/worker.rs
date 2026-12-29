@@ -1,5 +1,5 @@
 use crate::airplay::AirPlay;
-use crate::config::{Config, Dac};
+use crate::config::{Config, Dac, Source};
 use crate::dac::{chooseCard, listCards, setLevel, Card, DEFAULT_LEVEL};
 use crate::mpd::{getField, musicDir, quote, stateFile, Error, Fields, Output, Server};
 use crate::settings::{readSetting, saveSetting};
@@ -15,6 +15,8 @@ const TICKS_PER_CHECK: u32 = 4;
 const TAILSCALE_SOCKET: &str = "/run/tailscale/tailscaled.sock";
 // Plugging in a USB device can make the Pi drop the music drive for a few seconds
 const DROPOUT_LIMIT: Duration = Duration::from_secs(8);
+// Nothing tells the Pi when songs change on another computer
+const NETWORK_SCAN_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const MAX_RESUME_TRIES: u32 = 10;
 const UPCOMING_LIMIT: usize = 50;
 const AIRPLAY_RETRY: Duration = Duration::from_secs(5);
@@ -70,10 +72,16 @@ pub struct Status {
 	pub clock: String,
 	pub uptime: String,
 	pub dac: String,
-	pub has_source: bool,
+	pub sources: Vec<SourceStatus>,
 	pub has_network: bool,
 	pub has_airplay: bool,
 	pub has_tailscale: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourceStatus {
+	pub is_network: bool,
+	pub is_available: bool,
 }
 
 pub enum Request {
@@ -103,6 +111,13 @@ pub enum Update {
 	Status(Status),
 }
 
+#[derive(PartialEq)]
+struct Library {
+	genres: Vec<Group>,
+	artists: Vec<Group>,
+	albums: Vec<Selection>,
+}
+
 pub struct Worker<P: Fn(Update)> {
 	config: Config,
 	run_dir: PathBuf,
@@ -121,6 +136,8 @@ pub struct Worker<P: Fn(Update)> {
 	notice: String,
 	status: Option<Status>,
 	is_updating: bool,
+	last_scan: Instant,
+	library: Option<Library>,
 	lost_since: Option<Instant>,
 	resume_point: Option<(String, u32)>,
 	resume_tries: u32,
@@ -153,6 +170,8 @@ impl<P: Fn(Update)> Worker<P> {
 			notice: String::new(),
 			status: None,
 			is_updating: false,
+			last_scan: Instant::now(),
+			library: None,
 			lost_since: None,
 			resume_point: None,
 			resume_tries: 0,
@@ -235,8 +254,33 @@ impl<P: Fn(Update)> Worker<P> {
 
 	fn startUpdate(&mut self) -> Result<(), Error> {
 		self.is_updating = true;
+		self.last_scan = Instant::now();
 		(self.publish)(Update::Scanning(true));
 		self.send(&["update"]).map(|_| ())
+	}
+
+	fn scanNetwork(&mut self) -> Result<(), Error> {
+		if self.is_updating || self.last_scan.elapsed() < NETWORK_SCAN_INTERVAL {
+			return Ok(());
+		}
+		self.last_scan = Instant::now();
+		let sources = self.config.sources.iter();
+		let names: Vec<_> = sources
+			.filter(|source| source.is_network && self.available.contains(&source.name))
+			.map(|source| source.name.clone())
+			.collect();
+		for name in names {
+			self.is_updating = true;
+			self.send(&["update", &name])?;
+		}
+		Ok(())
+	}
+
+	fn isDrive(&self, name: &str) -> bool {
+		self.config
+			.sources
+			.iter()
+			.any(|source| source.name == name && !source.is_network)
 	}
 
 	fn checkHardware(&mut self) {
@@ -258,8 +302,14 @@ impl<P: Fn(Update)> Worker<P> {
 		self.prepareNewCards();
 
 		let available = listAvailable(&self.config.sources);
-		let has_lost_source = self.available.iter().any(|name| !available.contains(name));
-		let is_dropout = has_lost_source && self.lost_since.get_or_insert_with(Instant::now).elapsed() < DROPOUT_LIMIT;
+		let lost: Vec<_> = self
+			.available
+			.iter()
+			.filter(|name| !available.contains(name))
+			.cloned()
+			.collect();
+		let has_lost_drive = lost.iter().any(|name| self.isDrive(name));
+		let is_dropout = has_lost_drive && self.lost_since.get_or_insert_with(Instant::now).elapsed() < DROPOUT_LIMIT;
 		if !is_dropout && (available != self.available || self.server.is_none()) {
 			if let Err(error) = linkSources(&musicDir(&self.config.data_dir), &self.config.sources, &available) {
 				eprintln!("!! could not link the sources: {error}");
@@ -267,7 +317,11 @@ impl<P: Fn(Update)> Worker<P> {
 			}
 			self.available = available;
 			let mut result = Ok(());
-			if has_lost_source {
+			// The scan below removes the songs of a lost share, and MPD goes on with the next song it has
+			if lost
+				.iter()
+				.any(|name| self.isDrive(name) && isInSource(&self.playing.file, name))
+			{
 				self.selection = None;
 				self.resume_point = None;
 				result = self.send(&["clear"]).map(|_| ());
@@ -283,6 +337,8 @@ impl<P: Fn(Update)> Worker<P> {
 			let result = self.startUpdate();
 			self.report(result);
 		}
+		let result = self.scanNetwork();
+		self.report(result);
 	}
 
 	// MPD only learns about a new DAC when it starts, so do that before someone picks it
@@ -360,13 +416,25 @@ impl<P: Fn(Update)> Worker<P> {
 		});
 	}
 
+	fn readSource(&self, source: &Source) -> SourceStatus {
+		SourceStatus {
+			is_network: source.is_network,
+			is_available: self.available.contains(&source.name),
+		}
+	}
+
 	fn publishStatus(&mut self) {
 		let has_network = hasNetwork();
 		let status = Status {
 			clock: readClock(),
 			uptime: readUptime(),
 			dac: self.current.as_ref().map(|card| card.name.clone()).unwrap_or_default(),
-			has_source: !self.available.is_empty(),
+			sources: self
+				.config
+				.sources
+				.iter()
+				.map(|source| self.readSource(source))
+				.collect(),
 			has_network,
 			has_airplay: self.airplay.as_ref().is_some_and(AirPlay::isConnected),
 			has_tailscale: has_network && tailscale::isOnline(Path::new(TAILSCALE_SOCKET)),
@@ -626,9 +694,21 @@ impl<P: Fn(Update)> Worker<P> {
 		// MPD uses the artist of a song that has no album artist
 		let artists = readArtists(&self.send(&["count", "group", "albumartist"])?);
 		let albums = readAlbums(&self.send(&["list", "album", "group", "albumartist"])?);
-		(self.publish)(Update::Genres(genres));
-		(self.publish)(Update::Artists(artists));
-		(self.publish)(Update::Albums(albums));
+		let library = Some(Library {
+			genres,
+			artists,
+			albums,
+		});
+		// New lists scroll the screen back to the top, so a scan that finds nothing must not send them
+		if library == self.library {
+			return Ok(());
+		}
+		self.library = library;
+		if let Some(library) = &self.library {
+			(self.publish)(Update::Genres(library.genres.clone()));
+			(self.publish)(Update::Artists(library.artists.clone()));
+			(self.publish)(Update::Albums(library.albums.clone()));
+		}
 		Ok(())
 	}
 
@@ -660,6 +740,10 @@ impl<P: Fn(Update)> Worker<P> {
 		(self.publish)(Update::Cover(cover));
 		Ok(())
 	}
+}
+
+fn isInSource(file: &str, source: &str) -> bool {
+	file.strip_prefix(source).is_some_and(|rest| rest.starts_with('/'))
 }
 
 // The Pi has no clock battery, so the time is wrong after a power cut until the network sets it
@@ -1076,6 +1160,103 @@ done
 	}
 
 	#[test]
+	fn findsTheSourceOfASong() {
+		assert!(isInSource("Network/a.mp3", "Network"));
+		assert!(!isInSource("Network 2/a.mp3", "Network"));
+		assert!(!isInSource("", "Network"));
+	}
+
+	#[test]
+	#[ignore = "needs mpd and ffmpeg"]
+	fn keepsPlayingWhenAnotherSourceIsLost() {
+		let folder = std::env::temp_dir().join(format!("hi-pi-share-{}", std::process::id()));
+		let script = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/test-songs.sh");
+		for name in ["usb", "share"] {
+			assert!(Command::new("sh")
+				.arg(script)
+				.arg(folder.join(name))
+				.status()
+				.unwrap()
+				.success());
+		}
+		fs::create_dir_all(folder.join("data")).unwrap();
+		fs::create_dir_all(folder.join("asound")).unwrap();
+		let source = |name: &str, path: &str, is_network| Source {
+			name: name.into(),
+			path: folder.join(path),
+			is_network,
+		};
+		let config = Config {
+			rotation: 0,
+			sleep_minutes: 0,
+			airplay_name: String::new(),
+			data_dir: folder.join("data"),
+			dacs: Vec::new(),
+			sources: vec![source("USB", "usb", false), source("Network", "share", true)],
+		};
+		let free_port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let port = free_port.local_addr().unwrap().port();
+		drop(free_port);
+		let (requests, received) = channel();
+		let (publish, updates) = channel();
+		let harness = Harness {
+			folder: folder.clone(),
+			requests,
+			updates,
+		};
+		harness.setCards(&["Audio"]);
+		let worker = Worker::new(
+			config,
+			folder.join("asound"),
+			port,
+			|_| Output::Silent,
+			move |update| {
+				let _ = publish.send(update);
+			},
+		);
+		let thread = thread::spawn(move || worker.run(received));
+		let hasSongs =
+			|count| move |update: &Update| matches!(update, Update::Genres(genres) if genres[0].song_count == count);
+		harness.waitFor("songs from both", hasSongs(12));
+
+		harness.requests.send(Request::Play(Selection::All)).unwrap();
+		while !isInSource(
+			&harness.waitForSong("any song", |playing| playing.is_playing).file,
+			"USB",
+		) {
+			harness.requests.send(Request::Next).unwrap();
+		}
+		fs::rename(folder.join("share"), folder.join("off")).unwrap();
+		harness.waitFor("songs from the drive", hasSongs(6));
+		harness.waitForSong("music from the drive", |playing| {
+			playing.is_playing && isInSource(&playing.file, "USB")
+		});
+
+		fs::rename(folder.join("off"), folder.join("share")).unwrap();
+		harness.waitFor("songs from both again", hasSongs(12));
+		harness.requests.send(Request::Play(Selection::All)).unwrap();
+		while !isInSource(
+			&harness.waitForSong("any song", |playing| playing.is_playing).file,
+			"Network",
+		) {
+			harness.requests.send(Request::Next).unwrap();
+		}
+		fs::rename(folder.join("share"), folder.join("off")).unwrap();
+		harness.waitFor("songs from the drive again", hasSongs(6));
+		// MPD has the short test song in memory, so it would first play on to its end
+		let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+		stream.write_all(b"seekcur 19\nclose\n").unwrap();
+		stream.read_to_end(&mut Vec::new()).unwrap();
+		harness.waitForSong("the next song from the drive", |playing| {
+			playing.is_playing && isInSource(&playing.file, "USB")
+		});
+
+		harness.requests.send(Request::Quit).unwrap();
+		thread.join().unwrap();
+		fs::remove_dir_all(&folder).unwrap();
+	}
+
+	#[test]
 	#[ignore = "needs mpd and ffmpeg"]
 	fn playsMusicWithRealMpd() {
 		let folder = std::env::temp_dir().join(format!("hi-pi-worker-{}", std::process::id()));
@@ -1101,6 +1282,7 @@ done
 			sources: vec![Source {
 				name: "USB".into(),
 				path: folder.join("usb"),
+				is_network: false,
 			}],
 		};
 		let (requests, received) = channel();

@@ -24,6 +24,11 @@ export struct DacItem {
 	is-current: bool,
 }
 
+export struct SourceItem {
+	is-network: bool,
+	is-available: bool,
+}
+
 component StatusText inherits Text {
 	color: Theme.muted;
 	font-size: 13px;
@@ -58,7 +63,7 @@ component StatusBar inherits Rectangle {
 	in property <string> clock;
 	in property <string> uptime;
 	in property <string> dac-name;
-	in property <bool> has-source;
+	in property <[SourceItem]> sources;
 	in property <bool> has-network;
 	in property <bool> has-airplay;
 	in property <bool> has-tailscale;
@@ -84,9 +89,9 @@ component StatusBar inherits Rectangle {
 			text: root.dac-name;
 		}
 
-		StatusIcon {
-			icon: @image-url("icons/usb.svg");
-			is-off: !root.has-source;
+		for source in root.sources: StatusIcon {
+			icon: source.is-network ? @image-url("icons/nas.svg") : @image-url("icons/usb.svg");
+			is-off: !source.is-available;
 		}
 
 		StatusIcon {
@@ -599,7 +604,7 @@ export component App inherits Window {
 	in property <string> clock;
 	in property <string> uptime;
 	in property <string> dac-name;
-	in property <bool> has-source;
+	in property <[SourceItem]> sources;
 	in property <bool> has-network;
 	in property <bool> has-airplay;
 	in property <bool> has-tailscale;
@@ -732,7 +737,7 @@ export component App inherits Window {
 				clock: root.clock;
 				uptime: root.uptime;
 				dac-name: root.dac-name;
-				has-source: root.has-source;
+				sources: root.sources;
 				has-network: root.has-network;
 				has-airplay: root.has-airplay;
 				has-tailscale: root.has-tailscale;

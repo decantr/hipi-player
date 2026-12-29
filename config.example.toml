@@ -25,3 +25,9 @@ level = "100%"
 [[sources]]
 name = "USB"
 path = "/mnt/music"
+
+# make pi-share adds this one
+# [[sources]]
+# name = "Network"
+# path = "/run/hi-pi-share/music"
+# is_network = true

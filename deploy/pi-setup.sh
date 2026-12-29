@@ -1,5 +1,5 @@
 #!/bin/sh
-# usage: sudo sh pi-setup.sh setup|status
+# usage: sudo sh pi-setup.sh setup|share|status
 
 _info() {
 	echo ":: $(date -u "+%F %T") : $1"
@@ -106,6 +106,149 @@ allowMusicSync() {
 	EOF
 	chmod 755 /usr/local/sbin/hi-pi-music
 	addSudoRule 020_hi-pi-music '/usr/local/sbin/hi-pi-music ""'
+}
+
+addShareService() {
+	addFile /usr/local/sbin/hi-pi-share <<-EOF
+		#!/bin/sh
+		# usage: hi-pi-share, or hi-pi-share test to only try the connection
+
+		folder=/mnt/share
+		link=/run/hi-pi-share/music
+		proof=/run/hi-pi-share/readable
+		options="ro,credentials=$share_dir/login,uid=$player_uid,gid=$player_uid,iocharset=utf8,soft,echo_interval=2"
+	EOF
+	cat >>/usr/local/sbin/hi-pi-share <<-'EOF'
+
+		isMounted() {
+			# Asking the folder itself would hang while its computer is off
+			grep -q " $folder cifs " /proc/mounts
+		}
+
+		isAnswering() {
+			timeout 3 bash -c ': <>"/dev/tcp/$0/445"' "$host" 2>/dev/null
+		}
+
+		isReadable() {
+			# The free space always comes from the computer, but the Pi can answer for a folder from memory
+			rm -f "$proof"
+			{ stat -f "$folder" >/dev/null 2>&1 && touch "$proof"; } &
+			# Even a killed check can hang, so this does not wait for it
+			for _ in 1 2 3 4 5; do
+				sleep 1
+				[ ! -e "$proof" ] || return 0
+			done
+			return 1
+		}
+
+		connect() {
+			isMounted || message=$(mount -t cifs -o "$options" "$address" "$folder" 2>&1) || return 1
+			[ -L "$link" ] || { ln -s "$folder" "$link" && echo "connected to $address"; }
+		}
+
+		disconnect() {
+			# The player must lose sight of the share first, or it could hang on it
+			rm -f "$link"
+			isMounted && umount -f -l "$folder" && echo "disconnected from $address"
+		}
+
+		read -r address </etc/hi-pi-share/address || exit 1
+		host=${address#//}
+		host=${host%%/*}
+
+		if [ "$1" = test ]; then
+			isAnswering || { echo "!! $host does not answer"; exit 1; }
+			test_folder=$(mktemp -d)
+			mount -t cifs -o "$options" "$address" "$test_folder" && ls "$test_folder" >/dev/null && umount "$test_folder"
+			result=$?
+			rmdir "$test_folder"
+			exit "$result"
+		fi
+
+		trap 'disconnect; exit 0' INT TERM
+		failures=0
+		last_message=
+		while true; do
+			pause=3
+			if isAnswering && { ! isMounted || isReadable; }; then
+				failures=0
+				if connect; then
+					last_message=
+				else
+					# Many quick tries with a wrong password can lock the account
+					pause=30
+					[ "$message" = "$last_message" ] || echo "!! $message" | head -n 1
+					last_message="$message"
+				fi
+			else
+				failures=$((failures + 1))
+				[ "$failures" -lt 2 ] || disconnect
+			fi
+			sleep "$pause" &
+			wait $!
+		done
+	EOF
+	chmod 755 /usr/local/sbin/hi-pi-share
+	[ -d /mnt/share ] || { mkdir /mnt/share && record "folder /mnt/share"; }
+	addFile /etc/systemd/system/hi-pi-share.service <<-EOF
+		[Unit]
+		Description=Network music share
+		After=network.target
+		ConditionPathExists=$share_dir/address
+
+		[Service]
+		ExecStart=/usr/local/sbin/hi-pi-share
+		RuntimeDirectory=hi-pi-share
+		Restart=always
+		RestartSec=5
+
+		[Install]
+		WantedBy=multi-user.target
+	EOF
+	systemctl daemon-reload
+	systemctl enable hi-pi-share.service
+}
+
+ask() {
+	printf '%s: ' "$1" >&2
+	read -r answer
+	echo "$answer"
+}
+
+setShare() {
+	[ -x /usr/local/sbin/hi-pi-share ] || _error "run make pi-setup first"
+	share_host=$(ask "Computer with the music, such as macmini.local")
+	share_name=$(ask "Name of the shared folder")
+	share_user=$(ask "User name on that computer")
+	stty -echo
+	share_password=$(ask "Password")
+	stty echo
+	echo
+	[ -n "$share_host" ] && [ -n "$share_name" ] && [ -n "$share_user" ] || _error "an answer was empty, so nothing was changed"
+
+	old_dir=$(mktemp -d)
+	[ ! -e "$share_dir/address" ] || cp -p "$share_dir/address" "$share_dir/login" "$old_dir/"
+	record "folder $share_dir"
+	mkdir -p "$share_dir"
+	chmod 700 "$share_dir"
+	echo "//$share_host/$share_name" >"$share_dir/address"
+	(umask 077 && printf 'username=%s\npassword=%s\n' "$share_user" "$share_password" >"$share_dir/login")
+	if ! /usr/local/sbin/hi-pi-share test; then
+		rm -f "$share_dir/address" "$share_dir/login"
+		[ ! -e "$old_dir/address" ] || cp -p "$old_dir/address" "$old_dir/login" "$share_dir/"
+		rm -r "$old_dir"
+		_error "could not open the share, so nothing was changed"
+	fi
+	rm -r "$old_dir"
+
+	config="$(getent passwd "$player_user" | cut -d: -f6)/hi-pi/config.toml"
+	if [ -f "$config" ] && ! grep -q '^path = "/run/hi-pi-share/music"' "$config"; then
+		printf '\n[[sources]]\nname = "Network"\npath = "/run/hi-pi-share/music"\nis_network = true\n' >>"$config"
+	fi
+	sync
+	systemctl restart hi-pi-share.service
+	systemctl try-restart hi-pi.service
+	_info "the share is connected, and the player is scanning it"
 }
 
 addSudoRule() {
@@ -294,6 +437,7 @@ setup() {
 	installPackages
 	addMusicMount
 	allowMusicSync
+	addShareService
 	reduceCardWrites
 	disableUnused
 	useNetworkd
@@ -315,15 +459,17 @@ status() {
 	cat "$added_file"
 }
 
-packages="tailscale systemd-resolved mpd alsa-utils rsync libinput10 libxkbcommon0 libgbm1 libegl1 libgles2 libgl1-mesa-dri libfontconfig1 fonts-noto-core fonts-noto-cjk avahi-daemon libavahi-client3 libconfig11 libplist-2.0-4 libpopt0 libsodium23 libsoxr0"
+packages="tailscale systemd-resolved mpd alsa-utils rsync cifs-utils libinput10 libxkbcommon0 libgbm1 libegl1 libgles2 libgl1-mesa-dri libfontconfig1 fonts-noto-core fonts-noto-cjk avahi-daemon libavahi-client3 libconfig11 libplist-2.0-4 libpopt0 libsodium23 libsoxr0"
 state_dir=/var/lib/hi-pi-setup
 added_file="$state_dir/added"
 player_user="${SUDO_USER:-}"
 [ "$(id -u)" -eq 0 ] && [ -n "$player_user" ] || _error "run this with sudo, from the account that runs the player"
 player_uid=$(id -u "$player_user")
+share_dir=/etc/hi-pi-share
 
 case "$1" in
 	setup) setup ;;
+	share) setShare ;;
 	status) status ;;
-	*) _error "usage: sudo sh pi-setup.sh setup|status" ;;
+	*) _error "usage: sudo sh pi-setup.sh setup|share|status" ;;
 esac

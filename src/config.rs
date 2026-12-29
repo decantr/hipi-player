@@ -31,6 +31,8 @@ pub struct Dac {
 pub struct Source {
 	pub name: String,
 	pub path: PathBuf,
+	#[serde(default)]
+	pub is_network: bool,
 }
 
 fn defaultSleepMinutes() -> u32 {

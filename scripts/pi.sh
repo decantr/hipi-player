@@ -1,5 +1,5 @@
 #!/bin/sh
-# usage: pi.sh <user@host> setup|status|tailscale|deploy|logs
+# usage: pi.sh <user@host> setup|share|status|tailscale|deploy|logs
 
 _error() {
 	echo "!! $(date -u "+%F %T") : $1"
@@ -28,9 +28,9 @@ host="$1"
 cd "$(dirname "$0")/.." || exit 1
 
 case "$2" in
-	setup | status) runSetup "$2" ;;
+	setup | share | status) runSetup "$2" ;;
 	tailscale) ssh -t "$host" 'sudo tailscale up' ;;
 	deploy) deploy ;;
 	logs) ssh "$host" 'journalctl -u hi-pi -n 50 --no-pager' ;;
-	*) _error "usage: pi.sh <user@host> setup|status|tailscale|deploy|logs" ;;
+	*) _error "usage: pi.sh <user@host> setup|share|status|tailscale|deploy|logs" ;;
 esac
