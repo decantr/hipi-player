@@ -253,25 +253,77 @@ impl<P: Fn(Update)> Worker<P> {
 	}
 
 	fn startUpdate(&mut self) -> Result<(), Error> {
-		self.is_updating = true;
-		self.last_scan = Instant::now();
 		(self.publish)(Update::Scanning(true));
-		self.send(&["update"]).map(|_| ())
+		// Scanning everything at once would forget the songs of a source that is missing for a moment
+		let mut names = self.available.clone();
+		let folders = self.send(&["lsinfo", "/"])?;
+		names.extend(
+			folders
+				.iter()
+				.filter(|(key, name)| {
+					key == "directory" && self.config.sources.iter().all(|source| source.name != *name)
+				})
+				.map(|(_, name)| name.clone()),
+		);
+		self.scan(&names)?;
+		if names.is_empty() {
+			(self.publish)(Update::Scanning(false));
+		}
+		Ok(())
+	}
+
+	fn scan(&mut self, names: &[String]) -> Result<(), Error> {
+		self.last_scan = Instant::now();
+		for name in names {
+			self.is_updating = true;
+			self.send(&["update", name])?;
+		}
+		Ok(())
 	}
 
 	fn scanNetwork(&mut self) -> Result<(), Error> {
 		if self.is_updating || self.last_scan.elapsed() < NETWORK_SCAN_INTERVAL {
 			return Ok(());
 		}
-		self.last_scan = Instant::now();
 		let sources = self.config.sources.iter();
 		let names: Vec<_> = sources
 			.filter(|source| source.is_network && self.available.contains(&source.name))
 			.map(|source| source.name.clone())
 			.collect();
-		for name in names {
-			self.is_updating = true;
-			self.send(&["update", &name])?;
+		self.scan(&names)
+	}
+
+	// Leaves out the songs of missing sources
+	fn availableFilter(&self, filter: Option<String>) -> Option<String> {
+		let missing = self
+			.config
+			.sources
+			.iter()
+			.filter(|source| !self.available.contains(&source.name));
+		let filters: Vec<_> = filter
+			.into_iter()
+			.chain(missing.map(|source| format!("(!(base {}))", quote(&source.name))))
+			.collect();
+		match filters.as_slice() {
+			[] => None,
+			[filter] => Some(filter.clone()),
+			filters => Some(format!("({})", filters.join(" AND "))),
+		}
+	}
+
+	fn dropLostSongs(&mut self, lost: &[String]) -> Result<(), Error> {
+		for name in lost {
+			let songs = self.send(&["playlistfind", &format!("(base {})", quote(name))])?;
+			let current = self.playing.file.clone();
+			for song in songs.chunk_by(|_, (key, _)| key != "file") {
+				// MPD can play on from memory, and goes to the next song by itself
+				if getField(song, "file") == Some(&current) {
+					continue;
+				}
+				if let Some(id) = getField(song, "Id") {
+					self.send(&["deleteid", id])?;
+				}
+			}
 		}
 		Ok(())
 	}
@@ -315,9 +367,9 @@ impl<P: Fn(Update)> Worker<P> {
 				eprintln!("!! could not link the sources: {error}");
 				return;
 			}
+			let had_server = self.server.is_some();
 			self.available = available;
 			let mut result = Ok(());
-			// The scan below removes the songs of a lost share, and MPD goes on with the next song it has
 			if lost
 				.iter()
 				.any(|name| self.isDrive(name) && isInSource(&self.playing.file, name))
@@ -326,7 +378,11 @@ impl<P: Fn(Update)> Worker<P> {
 				self.resume_point = None;
 				result = self.send(&["clear"]).map(|_| ());
 			}
-			let result = result.and_then(|_| self.startUpdate());
+			let result = result
+				.and_then(|_| self.dropLostSongs(&lost))
+				.and_then(|_| self.loadLibrary())
+				// Starting MPD has already started a scan
+				.and_then(|_| if had_server { self.startUpdate() } else { Ok(()) });
 			self.report(result);
 		}
 		if !is_dropout {
@@ -579,7 +635,10 @@ impl<P: Fn(Update)> Worker<P> {
 		self.resume_point = None;
 		self.send(&["clear"])?;
 		match &selection {
-			Selection::All => self.send(&["add", "/"]).map(|_| ())?,
+			Selection::All => match self.availableFilter(None) {
+				Some(filter) => self.send(&["findadd", &filter]).map(|_| ())?,
+				None => self.send(&["add", "/"]).map(|_| ())?,
+			},
 			Selection::Unsorted => self.addMatches("genre", "")?,
 			Selection::Genre(name) => self.addMatches("genre", name)?,
 			Selection::Artist(name) => self.addMatches("albumartist", name)?,
@@ -597,7 +656,8 @@ impl<P: Fn(Update)> Worker<P> {
 	}
 
 	fn addMatches(&mut self, tag: &str, value: &str) -> Result<(), Error> {
-		self.send(&["findadd", &tagFilter(tag, value)]).map(|_| ())
+		let filter = self.availableFilter(Some(tagFilter(tag, value))).unwrap_or_default();
+		self.send(&["findadd", &filter]).map(|_| ())
 	}
 
 	fn addAlbum(&mut self, title: &str, artist: &str) -> Result<(), Error> {
@@ -606,6 +666,7 @@ impl<P: Fn(Update)> Worker<P> {
 			tagFilter("album", title),
 			tagFilter("albumartist", artist)
 		);
+		let filter = self.availableFilter(Some(filter)).unwrap_or_default();
 		for file in sortTracks(&self.send(&["find", &filter])?) {
 			self.send(&["add", &file])?;
 		}
@@ -686,14 +747,31 @@ impl<P: Fn(Update)> Worker<P> {
 	}
 
 	fn loadLibrary(&mut self) -> Result<(), Error> {
-		let stats = self.send(&["stats"])?;
-		let total = getField(&stats, "songs")
+		let filter = self.availableFilter(None);
+		let query = |start: &[&'static str], end: &[&'static str]| {
+			let mut query: Vec<String> = start.iter().map(|word| word.to_string()).collect();
+			query.extend(filter.clone());
+			query.extend(end.iter().map(|word| word.to_string()));
+			query
+		};
+		let queries = [
+			query(if filter.is_some() { &["count"] } else { &["stats"] }, &[]),
+			query(&["count"], &["group", "genre"]),
+			// MPD uses the artist of a song that has no album artist
+			query(&["count"], &["group", "albumartist"]),
+			query(&["list", "album"], &["group", "albumartist"]),
+		];
+		let mut results = Vec::new();
+		for query in &queries {
+			let query: Vec<_> = query.iter().map(String::as_str).collect();
+			results.push(self.send(&query)?);
+		}
+		let total = getField(&results[0], "songs")
 			.and_then(|count| count.parse().ok())
 			.unwrap_or(0);
-		let genres = readGenres(&self.send(&["count", "group", "genre"])?, total);
-		// MPD uses the artist of a song that has no album artist
-		let artists = readArtists(&self.send(&["count", "group", "albumartist"])?);
-		let albums = readAlbums(&self.send(&["list", "album", "group", "albumartist"])?);
+		let genres = readGenres(&results[1], total);
+		let artists = readArtists(&results[2]);
+		let albums = readAlbums(&results[3]);
 		let library = Some(Library {
 			genres,
 			artists,
@@ -1234,6 +1312,11 @@ done
 
 		fs::rename(folder.join("off"), folder.join("share")).unwrap();
 		harness.waitFor("songs from both again", hasSongs(12));
+		let is_remembered = !harness
+			.updates
+			.try_iter()
+			.any(|update| matches!(update, Update::Genres(genres) if genres[0].song_count != 12));
+		assert!(is_remembered, "the songs of the share should come back all at once");
 		harness.requests.send(Request::Play(Selection::All)).unwrap();
 		while !isInSource(
 			&harness.waitForSong("any song", |playing| playing.is_playing).file,
