@@ -5,15 +5,18 @@ use crate::mpd::{getField, musicDir, quote, stateFile, Error, Fields, Output, Se
 use crate::settings::{readSetting, saveSetting};
 use crate::sources::{linkSources, listAvailable};
 use crate::tailscale;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::thread;
 use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_millis(500);
 const TICKS_PER_CHECK: u32 = 4;
 // Opening a song on a network share takes up to a second, so quick skips stay silent and open only the last one
-const SKIP_DELAY: Duration = Duration::from_millis(250);
+const SKIP_DELAY: Duration = Duration::from_millis(200);
+const FETCH_SIZE: usize = 256 * 1024;
 const TAILSCALE_SOCKET: &str = "/run/tailscale/tailscaled.sock";
 // Plugging in a USB device can make the Pi drop the music drive for a few seconds
 const DROPOUT_LIMIT: Duration = Duration::from_secs(8);
@@ -143,6 +146,7 @@ pub struct Worker<P: Fn(Update)> {
 	needs_cover: bool,
 	queue_position: Option<(usize, usize)>,
 	skip_to: Option<usize>,
+	fetcher: Sender<PathBuf>,
 	lost_since: Option<Instant>,
 	resume_point: Option<(String, u32)>,
 	resume_tries: u32,
@@ -180,6 +184,7 @@ impl<P: Fn(Update)> Worker<P> {
 			needs_cover: false,
 			queue_position: None,
 			skip_to: None,
+			fetcher: startFetcher(),
 			lost_since: None,
 			resume_point: None,
 			resume_tries: 0,
@@ -675,6 +680,9 @@ impl<P: Fn(Update)> Worker<P> {
 			is_playing: true,
 			..readPlaying(&song, &song, self.selection.as_ref())
 		};
+		let _ = self
+			.fetcher
+			.send(musicDir(&self.config.data_dir).join(&self.playing.file));
 		self.publishPlaying()
 	}
 
@@ -1004,6 +1012,22 @@ fn readAlbums(fields: &Fields) -> Vec<Selection> {
 		.into_iter()
 		.map(|(title, artist)| Selection::Album { title, artist })
 		.collect()
+}
+
+fn startFetcher() -> Sender<PathBuf> {
+	let (fetcher, songs) = channel::<PathBuf>();
+	thread::spawn(move || {
+		while let Ok(song) = songs.recv() {
+			// Fetching every skipped song from a network share at once delays the one that plays
+			let newest = songs.try_iter().last().unwrap_or(song);
+			let _ = fetchStart(&newest);
+		}
+	});
+	fetcher
+}
+
+fn fetchStart(song: &Path) -> io::Result<()> {
+	File::open(song)?.read_exact(&mut vec![0; FETCH_SIZE])
 }
 
 // The queue repeats, so the songs at its start come after the last one
