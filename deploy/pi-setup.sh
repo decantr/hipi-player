@@ -207,9 +207,10 @@ useNetworkd() {
 }
 
 keepNetworkName() {
-	# With IPv6, Avahi can see its own name as taken after the cable is replugged, and rename the Pi
+	# An IPv6 address change just after a cable is replugged makes Avahi see its own name as taken
 	record "no IPv6 in /etc/avahi/avahi-daemon.conf"
-	sed -i 's/^#*use-ipv6=.*/use-ipv6=no/' /etc/avahi/avahi-daemon.conf
+	sed -i -e 's/^#*use-ipv6=.*/use-ipv6=no/' \
+		-e 's/^#*publish-aaaa-on-ipv4=.*/publish-aaaa-on-ipv4=no/' /etc/avahi/avahi-daemon.conf
 	systemctl restart avahi-daemon.service
 }
 
