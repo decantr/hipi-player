@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_millis(500);
 const TICKS_PER_CHECK: u32 = 4;
+// Opening a song or its cover from a network share takes up to half a second, so quick skips only show names
+const SETTLE_DELAY: Duration = Duration::from_millis(250);
 const TAILSCALE_SOCKET: &str = "/run/tailscale/tailscaled.sock";
 // Plugging in a USB device can make the Pi drop the music drive for a few seconds
 const DROPOUT_LIMIT: Duration = Duration::from_secs(8);
@@ -138,6 +140,9 @@ pub struct Worker<P: Fn(Update)> {
 	is_updating: bool,
 	last_scan: Instant,
 	library: Option<Library>,
+	needs_cover: bool,
+	queue_position: Option<(usize, usize)>,
+	skip_to: Option<usize>,
 	lost_since: Option<Instant>,
 	resume_point: Option<(String, u32)>,
 	resume_tries: u32,
@@ -172,6 +177,9 @@ impl<P: Fn(Update)> Worker<P> {
 			is_updating: false,
 			last_scan: Instant::now(),
 			library: None,
+			needs_cover: false,
+			queue_position: None,
+			skip_to: None,
 			lost_since: None,
 			resume_point: None,
 			resume_tries: 0,
@@ -193,15 +201,32 @@ impl<P: Fn(Update)> Worker<P> {
 			}
 			tick = tick.wrapping_add(1);
 			self.updateAirPlay();
-			let result = self.refresh();
-			self.report(result);
-			match requests.recv_timeout(TICK) {
-				Ok(Request::Quit) | Err(RecvTimeoutError::Disconnected) => break,
-				Ok(request) => {
-					let result = self.handle(request);
-					self.report(result);
+			if self.skip_to.is_none() {
+				let result = self.refresh();
+				self.report(result);
+			}
+			let is_settling = self.skip_to.is_some() || self.needs_cover;
+			let wait = if is_settling { SETTLE_DELAY } else { TICK };
+			let mut next = requests.recv_timeout(wait);
+			if is_settling && matches!(next, Err(RecvTimeoutError::Timeout)) {
+				let result = if self.skip_to.is_some() {
+					self.finishSkip()
+				} else {
+					self.loadCover()
+				};
+				self.report(result);
+			}
+			while let Ok(request) = next {
+				if matches!(request, Request::Quit) {
+					self.stopServer();
+					return;
 				}
-				Err(RecvTimeoutError::Timeout) => {}
+				let result = self.handle(request);
+				self.report(result);
+				next = requests.recv_timeout(Duration::ZERO);
+			}
+			if matches!(next, Err(RecvTimeoutError::Disconnected)) {
+				break;
 			}
 		}
 		self.stopServer();
@@ -589,6 +614,11 @@ impl<P: Fn(Update)> Worker<P> {
 			self.stopAirPlay();
 		}
 		match request {
+			Request::Next | Request::Previous => {}
+			Request::Play(_) | Request::PlaySong(_) => self.skip_to = None,
+			_ => self.finishSkip()?,
+		}
+		match request {
 			Request::Play(selection) => self.play(selection)?,
 			Request::PlaySong(id) if self.current.is_some() => {
 				self.send(&["playid", &id])?;
@@ -600,10 +630,10 @@ impl<P: Fn(Update)> Worker<P> {
 				self.send(&["play"])?;
 			}
 			Request::Next if self.current.is_some() => {
-				self.send(&["next"])?;
+				self.skip(1)?;
 			}
 			Request::Previous if self.current.is_some() => {
-				self.send(&["previous"])?;
+				self.skip(-1)?;
 			}
 			Request::PickDac(id) => {
 				if let Err(error) = saveSetting(&self.config.data_dir, "dac", &id) {
@@ -625,6 +655,29 @@ impl<P: Fn(Update)> Worker<P> {
 			| Request::Quit => {}
 		}
 		Ok(())
+	}
+
+	fn skip(&mut self, step: isize) -> Result<(), Error> {
+		let Some((position, length)) = self.queue_position else {
+			return Ok(());
+		};
+		let start = self.skip_to.unwrap_or(position) as isize;
+		let target = (start + step).rem_euclid(length as isize) as usize;
+		let song = self.send(&["playlistinfo", &target.to_string()])?;
+		self.skip_to = Some(target);
+		self.playing = Playing {
+			is_playing: true,
+			..readPlaying(&song, &song, self.selection.as_ref())
+		};
+		self.publishPlaying()
+	}
+
+	fn finishSkip(&mut self) -> Result<(), Error> {
+		let Some(position) = self.skip_to.take() else {
+			return Ok(());
+		};
+		self.needs_cover = true;
+		self.send(&["play", &position.to_string()]).map(|_| ())
 	}
 
 	fn play(&mut self, selection: Selection) -> Result<(), Error> {
@@ -684,14 +737,16 @@ impl<P: Fn(Update)> Worker<P> {
 			self.loadLibrary()?;
 			(self.publish)(Update::Scanning(false));
 		}
+		let readNumber = |name| getField(&status, name).and_then(|value| value.parse().ok());
+		self.queue_position = readNumber("song").zip(readNumber("playlistlength"));
 		let song = self.send(&["currentsong"])?;
 		let playing = readPlaying(&status, &song, self.selection.as_ref());
 		let has_new_song = playing.file != self.playing.file;
 		self.playing = playing;
 		self.publishPlaying()?;
 		self.updateNotice(&status);
-		if has_new_song && !self.shown.is_airplay {
-			self.loadCover()?;
+		if has_new_song {
+			self.needs_cover = !self.shown.is_airplay;
 		}
 		self.loadUpcoming(&status)?;
 		if self.lost_since.is_none() {
@@ -808,6 +863,7 @@ impl<P: Fn(Update)> Worker<P> {
 	}
 
 	fn loadCover(&mut self) -> Result<(), Error> {
+		self.needs_cover = false;
 		let mut cover = Vec::new();
 		if let (Some(server), false) = (self.server.as_mut(), self.playing.file.is_empty()) {
 			cover = match server.client.readCover(&self.playing.file) {
@@ -1475,6 +1531,25 @@ done
 			"the songs after it",
 			|update| matches!(update, Update::Upcoming(after) if after[..2] == songs[3..]),
 		);
+
+		harness.requests.send(Request::Play(Selection::All)).unwrap();
+		let Update::Upcoming(songs) = harness.waitFor(
+			"a new queue",
+			|update| matches!(update, Update::Upcoming(songs) if songs.len() == 5),
+		) else {
+			unreachable!()
+		};
+		for request in [Request::Next, Request::Next, Request::Next, Request::Previous] {
+			harness.requests.send(request).unwrap();
+		}
+		for index in [0, 1, 2, 1] {
+			harness.waitForSong("the name of each skipped song", |playing| {
+				playing.title == songs[index].title
+			});
+		}
+		harness.waitForSong("only the last one to play", |playing| {
+			playing.title == songs[1].title && playing.is_playing && playing.elapsed >= 1
+		});
 
 		harness
 			.requests
