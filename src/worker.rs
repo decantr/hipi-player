@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_millis(500);
 const TICKS_PER_CHECK: u32 = 4;
-// Opening a song or its cover from a network share takes up to half a second, so quick skips only show names
-const SETTLE_DELAY: Duration = Duration::from_millis(250);
+// Opening a song on a network share takes up to a second, so quick skips stay silent and open only the last one
+const SKIP_DELAY: Duration = Duration::from_millis(250);
 const TAILSCALE_SOCKET: &str = "/run/tailscale/tailscaled.sock";
 // Plugging in a USB device can make the Pi drop the music drive for a few seconds
 const DROPOUT_LIMIT: Duration = Duration::from_secs(8);
@@ -201,18 +201,20 @@ impl<P: Fn(Update)> Worker<P> {
 			}
 			tick = tick.wrapping_add(1);
 			self.updateAirPlay();
-			if self.skip_to.is_none() {
+			let is_skipping = self.skip_to.is_some();
+			if !is_skipping {
 				let result = self.refresh();
 				self.report(result);
 			}
-			let is_settling = self.skip_to.is_some() || self.needs_cover;
-			let wait = if is_settling { SETTLE_DELAY } else { TICK };
-			let mut next = requests.recv_timeout(wait);
-			if is_settling && matches!(next, Err(RecvTimeoutError::Timeout)) {
-				let result = if self.skip_to.is_some() {
+			let mut next = requests.recv_timeout(if is_skipping { SKIP_DELAY } else { TICK });
+			// A cover from a network share takes up to half a second, and would hold up the next tap
+			if matches!(next, Err(RecvTimeoutError::Timeout)) {
+				let result = if is_skipping {
 					self.finishSkip()
-				} else {
+				} else if self.needs_cover {
 					self.loadCover()
+				} else {
+					Ok(())
 				};
 				self.report(result);
 			}
@@ -661,6 +663,10 @@ impl<P: Fn(Update)> Worker<P> {
 		let Some((position, length)) = self.queue_position else {
 			return Ok(());
 		};
+		if self.skip_to.is_none() && self.playing.is_playing {
+			self.send(&["pause", "1"])?;
+		}
+		self.resume_point = None;
 		let start = self.skip_to.unwrap_or(position) as isize;
 		let target = (start + step).rem_euclid(length as isize) as usize;
 		let song = self.send(&["playlistinfo", &target.to_string()])?;
