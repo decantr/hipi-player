@@ -24,6 +24,8 @@ pub struct Dac {
 	pub id: String,
 	pub name: Option<String>,
 	pub level: Option<String>,
+	#[serde(default)]
+	pub has_pops: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]

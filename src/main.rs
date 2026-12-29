@@ -69,7 +69,10 @@ fn chooseOutput(_: &Card) -> Output {
 
 #[cfg(not(target_os = "macos"))]
 fn chooseOutput(card: &Card) -> Output {
-	Output::Alsa(card.id.clone())
+	Output::Alsa {
+		card: card.id.clone(),
+		has_pops: card.has_pops,
+	}
 }
 
 fn connectCallbacks(app: &App, requests: std::sync::mpsc::Sender<Request>) {

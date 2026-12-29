@@ -7,6 +7,7 @@ pub struct Card {
 	pub id: String,
 	pub name: String,
 	pub is_usb: bool,
+	pub has_pops: bool,
 }
 
 pub fn listCards(asound: &Path) -> Vec<Card> {
@@ -20,7 +21,12 @@ pub fn listCards(asound: &Path) -> Vec<Card> {
 				.split_once(" - ")
 				.map_or(id.clone(), |(_, name)| name.trim().to_string());
 			let is_usb = asound.join(&id).join("usbid").exists();
-			Some(Card { id, name, is_usb })
+			Some(Card {
+				id,
+				name,
+				is_usb,
+				has_pops: false,
+			})
 		})
 		.filter(|card| !card.id.starts_with("vc4hdmi"))
 		.collect()
@@ -39,15 +45,79 @@ pub fn chooseCard<'a>(cards: &'a [Card], picked: Option<&str>, preferred: &[Stri
 // 0 dB, not 100%: some DACs report a range that goes above 0 dB and would add gain
 pub const DEFAULT_LEVEL: &str = "0dB";
 
-pub fn setLevel(id: &str, level: &str) {
-	let controls = match Command::new("amixer").args(["-c", id, "scontrols"]).output() {
-		Ok(output) => readControls(&String::from_utf8_lossy(&output.stdout)),
-		Err(error) => {
-			eprintln!("!! could not run amixer: {error}");
+const FADE_STEPS: i32 = 7;
+
+struct Control {
+	name: String,
+	low: i32,
+	full: i32,
+}
+
+pub struct Fader {
+	card: String,
+	level: String,
+	controls: Vec<Control>,
+	is_low: bool,
+}
+
+impl Fader {
+	pub fn new(card: &str, level: &str) -> Fader {
+		setLevel(card, level);
+		let controls = listControls(card)
+			.into_iter()
+			.filter_map(|name| {
+				let output = Command::new("amixer").args(["-c", card, "sget", &name]).output().ok()?;
+				let (low, full) = readRange(&String::from_utf8_lossy(&output.stdout))?;
+				Some(Control { name, low, full })
+			})
+			.collect();
+		Fader {
+			card: card.to_string(),
+			level: level.to_string(),
+			controls,
+			is_low: false,
+		}
+	}
+
+	pub fn fadeOut(&mut self) {
+		if self.is_low {
 			return;
 		}
-	};
-	for control in controls {
+		self.is_low = true;
+		for step in (0..FADE_STEPS).rev() {
+			self.setStep(step);
+		}
+	}
+
+	pub fn fadeIn(&mut self) {
+		for step in 1..FADE_STEPS {
+			self.setStep(step);
+		}
+		setLevel(&self.card, &self.level);
+		self.is_low = false;
+	}
+
+	fn setStep(&self, step: i32) {
+		for control in &self.controls {
+			let value = control.low + (control.full - control.low) * step / FADE_STEPS;
+			let _ = Command::new("amixer")
+				.args([
+					"-q",
+					"-c",
+					&self.card,
+					"--",
+					"sset",
+					&control.name,
+					"playback",
+					&value.to_string(),
+				])
+				.status();
+		}
+	}
+}
+
+pub fn setLevel(id: &str, level: &str) {
+	for control in listControls(id) {
 		let result = Command::new("amixer")
 			.args(["-q", "-c", id, "sset", &control, "playback", level, "unmute"])
 			.status();
@@ -55,6 +125,26 @@ pub fn setLevel(id: &str, level: &str) {
 			eprintln!("!! could not set {control} on {id} to {level}");
 		}
 	}
+}
+
+fn listControls(id: &str) -> Vec<String> {
+	match Command::new("amixer").args(["-c", id, "scontrols"]).output() {
+		Ok(output) => readControls(&String::from_utf8_lossy(&output.stdout)),
+		Err(error) => {
+			eprintln!("!! could not run amixer: {error}");
+			Vec::new()
+		}
+	}
+}
+
+fn readRange(text: &str) -> Option<(i32, i32)> {
+	let readNumber = |line: &str| line.split_whitespace().find_map(|word| word.parse().ok());
+	let low = text
+		.lines()
+		.find_map(|line| line.trim().strip_prefix("Limits:"))
+		.and_then(readNumber)?;
+	let full = text.lines().find(|line| line.contains("%]")).and_then(readNumber)?;
+	(low < full).then_some((low, full))
 }
 
 fn readControls(text: &str) -> Vec<String> {
@@ -74,6 +164,7 @@ mod tests {
 			id: id.into(),
 			name: id.into(),
 			is_usb,
+			has_pops: false,
 		}
 	}
 
@@ -96,7 +187,8 @@ mod tests {
 			Card {
 				id: "Audio".into(),
 				name: "SA9123 USB Audio".into(),
-				is_usb: true
+				is_usb: true,
+				has_pops: false,
 			}
 		);
 	}
@@ -105,6 +197,16 @@ mod tests {
 	fn skipsMicrophoneControls() {
 		let text = "Simple mixer control 'PCM',0\nSimple mixer control 'Mic',0\nSimple mixer control 'Capture',0\n";
 		assert_eq!(readControls(text), ["'PCM',0"]);
+	}
+
+	#[test]
+	fn readsVolumeRange() {
+		let fosi = "  Limits: Playback 0 - 7\n  Mono:\n  Front Left: Playback 7 [100%] [0.00dB] [on]\n";
+		let headphones = "  Limits: Playback -10239 - 400\n  Mono: Playback 0 [96%] [0.00dB] [on]\n";
+		let at_lowest = "  Limits: Playback 0 - 16\n  Mono: Playback 0 [0%] [0.00dB] [on]\n";
+		assert_eq!(readRange(fosi), Some((0, 7)));
+		assert_eq!(readRange(headphones), Some((-10239, 0)));
+		assert_eq!(readRange(at_lowest), None);
 	}
 
 	#[test]

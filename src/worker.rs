@@ -1,6 +1,6 @@
 use crate::airplay::AirPlay;
 use crate::config::{Config, Dac, Source};
-use crate::dac::{chooseCard, listCards, setLevel, Card, DEFAULT_LEVEL};
+use crate::dac::{chooseCard, listCards, setLevel, Card, Fader, DEFAULT_LEVEL};
 use crate::mpd::{getField, musicDir, quote, stateFile, Error, Fields, Output, Server};
 use crate::settings::{readSetting, saveSetting};
 use crate::sources::{linkSources, listAvailable};
@@ -17,6 +17,7 @@ const TICKS_PER_CHECK: u32 = 4;
 // Opening a song on a network share takes up to a second, so quick skips stay silent and open only the last one
 const SKIP_DELAY: Duration = Duration::from_millis(200);
 const FETCH_SIZE: usize = 256 * 1024;
+const START_LIMIT: Duration = Duration::from_millis(200);
 const TAILSCALE_SOCKET: &str = "/run/tailscale/tailscaled.sock";
 // Plugging in a USB device can make the Pi drop the music drive for a few seconds
 const DROPOUT_LIMIT: Duration = Duration::from_secs(8);
@@ -146,6 +147,8 @@ pub struct Worker<P: Fn(Update)> {
 	needs_cover: bool,
 	queue_position: Option<(usize, usize)>,
 	skip_to: Option<usize>,
+	skipped_at: Instant,
+	fader: Option<Fader>,
 	fetcher: Sender<PathBuf>,
 	lost_since: Option<Instant>,
 	resume_point: Option<(String, u32)>,
@@ -184,6 +187,8 @@ impl<P: Fn(Update)> Worker<P> {
 			needs_cover: false,
 			queue_position: None,
 			skip_to: None,
+			skipped_at: Instant::now(),
+			fader: None,
 			fetcher: startFetcher(),
 			lost_since: None,
 			resume_point: None,
@@ -211,7 +216,12 @@ impl<P: Fn(Update)> Worker<P> {
 				let result = self.refresh();
 				self.report(result);
 			}
-			let mut next = requests.recv_timeout(if is_skipping { SKIP_DELAY } else { TICK });
+			let wait = if is_skipping {
+				SKIP_DELAY.saturating_sub(self.skipped_at.elapsed())
+			} else {
+				TICK
+			};
+			let mut next = requests.recv_timeout(wait);
 			// A cover from a network share takes up to half a second, and would hold up the next tap
 			if matches!(next, Err(RecvTimeoutError::Timeout)) {
 				let result = if is_skipping {
@@ -444,7 +454,9 @@ impl<P: Fn(Update)> Worker<P> {
 		let mut cards = listCards(&self.asound);
 		cards.retain(|card| card.is_usb || self.findDac(&card.id).is_some());
 		for card in &mut cards {
-			if let Some(name) = self.findDac(&card.id).and_then(|dac| dac.name.as_ref()) {
+			let Some(dac) = self.findDac(&card.id) else { continue };
+			card.has_pops = dac.has_pops;
+			if let Some(name) = &dac.name {
 				card.name = name.clone();
 			}
 		}
@@ -486,14 +498,52 @@ impl<P: Fn(Update)> Worker<P> {
 		Ok(())
 	}
 
-	fn setVolume(&self) {
-		if let Some(Output::Alsa(id)) = self.current.as_ref().map(self.outputFor) {
+	fn setVolume(&mut self) {
+		self.fader = None;
+		if let Some(Output::Alsa { card, has_pops }) = self.current.as_ref().map(self.outputFor) {
 			let level = self
-				.findDac(&id)
+				.findDac(&card)
 				.and_then(|dac| dac.level.as_deref())
 				.unwrap_or(DEFAULT_LEVEL);
-			setLevel(&id, level);
+			if has_pops {
+				self.fader = Some(Fader::new(&card, level));
+			} else {
+				setLevel(&card, level);
+			}
 		}
+	}
+
+	fn fadeOut(&mut self) {
+		if let Some(fader) = &mut self.fader {
+			fader.fadeOut();
+		}
+	}
+
+	// The Fosi pops when a song starts, unless its volume is low at that moment
+	fn startQuietly(&mut self, start: impl FnOnce(&mut Self) -> Result<(), Error>) -> Result<(), Error> {
+		self.fadeOut();
+		let old_start = self.readStreamStart();
+		let result = start(self);
+		if self.fader.is_some() && result.is_ok() {
+			let started = Instant::now();
+			while started.elapsed() < START_LIMIT {
+				let new_start = self.readStreamStart();
+				if new_start.is_some() && new_start != old_start {
+					break;
+				}
+				thread::sleep(Duration::from_millis(5));
+			}
+		}
+		if let Some(fader) = &mut self.fader {
+			fader.fadeIn();
+		}
+		result
+	}
+
+	fn readStreamStart(&self) -> Option<String> {
+		let card = self.current.as_ref()?;
+		let status = fs::read_to_string(self.asound.join(&card.id).join("pcm0p/sub0/status")).ok()?;
+		findStreamStart(&status)
 	}
 
 	fn publishDacs(&self) {
@@ -626,9 +676,9 @@ impl<P: Fn(Update)> Worker<P> {
 			_ => self.finishSkip()?,
 		}
 		match request {
-			Request::Play(selection) => self.play(selection)?,
+			Request::Play(selection) => self.startQuietly(|worker| worker.play(selection))?,
 			Request::PlaySong(id) if self.current.is_some() => {
-				self.send(&["playid", &id])?;
+				self.startQuietly(|worker| worker.send(&["playid", &id]).map(|_| ()))?;
 			}
 			Request::TogglePlay if self.playing.is_playing => {
 				self.send(&["pause", "1"])?;
@@ -668,9 +718,8 @@ impl<P: Fn(Update)> Worker<P> {
 		let Some((position, length)) = self.queue_position else {
 			return Ok(());
 		};
-		if self.skip_to.is_none() && self.playing.is_playing {
-			self.send(&["pause", "1"])?;
-		}
+		let was_playing = self.skip_to.is_none() && self.playing.is_playing;
+		self.skipped_at = Instant::now();
 		self.resume_point = None;
 		let start = self.skip_to.unwrap_or(position) as isize;
 		let target = (start + step).rem_euclid(length as isize) as usize;
@@ -683,7 +732,13 @@ impl<P: Fn(Update)> Worker<P> {
 		let _ = self
 			.fetcher
 			.send(musicDir(&self.config.data_dir).join(&self.playing.file));
-		self.publishPlaying()
+		self.publishPlaying()?;
+		if was_playing && self.fader.is_some() {
+			self.fadeOut();
+		} else if was_playing {
+			self.send(&["pause", "1"])?;
+		}
+		Ok(())
 	}
 
 	fn finishSkip(&mut self) -> Result<(), Error> {
@@ -691,14 +746,16 @@ impl<P: Fn(Update)> Worker<P> {
 			return Ok(());
 		};
 		self.needs_cover = true;
-		self.send(&["play", &position.to_string()]).map(|_| ())
+		self.startQuietly(|worker| worker.send(&["play", &position.to_string()]).map(|_| ()))
 	}
 
 	fn play(&mut self, selection: Selection) -> Result<(), Error> {
 		if self.current.is_none() {
 			return Ok(());
 		}
-		self.setVolume();
+		if self.fader.is_none() {
+			self.setVolume();
+		}
 		self.resume_point = None;
 		self.send(&["clear"])?;
 		match &selection {
@@ -1014,6 +1071,11 @@ fn readAlbums(fields: &Fields) -> Vec<Selection> {
 		.collect()
 }
 
+fn findStreamStart(status: &str) -> Option<String> {
+	let time = status.lines().find(|line| line.starts_with("trigger_time"))?;
+	status.contains("RUNNING").then(|| time.to_string())
+}
+
 fn startFetcher() -> Sender<PathBuf> {
 	let (fetcher, songs) = channel::<PathBuf>();
 	thread::spawn(move || {
@@ -1324,6 +1386,17 @@ done
 	}
 
 	#[test]
+	fn findsWhenTheStreamStarted() {
+		let running = "state: RUNNING\nowner_pid   : 1\ntrigger_time: 5709.769237743\n";
+		assert_eq!(
+			findStreamStart(running).as_deref(),
+			Some("trigger_time: 5709.769237743")
+		);
+		assert_eq!(findStreamStart(&running.replace("RUNNING", "SETUP")), None);
+		assert_eq!(findStreamStart("closed\n"), None);
+	}
+
+	#[test]
 	fn findsTheSourceOfASong() {
 		assert!(isInSource("Network/a.mp3", "Network"));
 		assert!(!isInSource("Network 2/a.mp3", "Network"));
@@ -1447,6 +1520,7 @@ done
 				id: "Audio".into(),
 				name: Some("Fosi".into()),
 				level: None,
+				has_pops: false,
 			}],
 			sources: vec![Source {
 				name: "USB".into(),

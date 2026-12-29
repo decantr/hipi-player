@@ -8,9 +8,11 @@ airplay_name = "hi-pi"
 
 # In order of preference. Other USB DACs are used after these. IDs are from /proc/asound/cards
 # "level" is the volume of the DAC itself, 0dB if not set. The PS100 is silent at what it reports as 0 dB
+# "has_pops" is for a DAC that pops between songs: it plays at 44.1 kHz and is turned down while a song starts
 [[dacs]]
 id = "Audio"
 name = "Fosi"
+has_pops = true
 
 [[dacs]]
 id = "PS100"
