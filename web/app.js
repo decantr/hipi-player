@@ -4,6 +4,7 @@ const RETRY_DELAY = 1000;
 const SEARCH_DELAY = 250;
 const MATCH_LIMIT = 20;
 const SHORTCUTS = ["all", "favourites"];
+const SCREEN_SWITCHES = { status_bar: "Status bar", home_screen: "Home screen" };
 
 const find = (id) => document.getElementById(id);
 const tabs = [...document.querySelectorAll("[data-tab]")];
@@ -18,6 +19,7 @@ let search_state = "";
 let search_timer;
 let is_watching = false;
 let picked_song;
+let shown_settings;
 
 async function ask(path, body) {
 	const options = body && {
@@ -58,6 +60,7 @@ async function update(seen_version) {
 		showResults();
 	}
 	showPlaying();
+	showSettings();
 	showNotice(state.notice || (state.is_scanning ? "Looking for new music…" : ""));
 }
 
@@ -204,6 +207,65 @@ function buildIcon(name) {
 	return icon;
 }
 
+function buildSpinner() {
+	const spinner = buildIcon("spinner");
+	spinner.classList.add("spinning");
+	return spinner;
+}
+
+function buildOutputRow(dac) {
+	const row = buildRow({ title: dac.name }, () => send("pick_dac", { id: dac.id }));
+	row.disabled = Boolean(state.switching_to);
+	row.ariaPressed = String(dac.is_current);
+	if (state.switching_to === dac.id) {
+		row.append(buildSpinner());
+	} else if (dac.is_current) {
+		row.append(buildIcon("check"));
+	}
+	return row;
+}
+
+function buildScanRow(song_count) {
+	const title = state.is_scanning ? "Scanning for music" : "Scan for music";
+	const row = buildRow({ title, artist: `${song_count} ${song_count === 1 ? "song" : "songs"}` }, () => send("rescan"));
+	row.disabled = state.is_scanning;
+	if (state.is_scanning) {
+		row.append(buildSpinner());
+	}
+	return row;
+}
+
+function showSwitches() {
+	const rows = [...find("switches").children];
+	Object.keys(SCREEN_SWITCHES).forEach((name, index) => {
+		rows[index].ariaChecked = String(state.screen[name]);
+	});
+}
+
+function buildSwitchRow([name, title]) {
+	const row = buildRow({ title }, () => send("set_screen_switch", { switch: name, is_on: !state.screen[name] }));
+	const knob = document.createElement("i");
+	knob.className = "switch";
+	row.setAttribute("role", "switch");
+	row.append(knob);
+	return row;
+}
+
+function showSettings() {
+	const all_music = library.genres.find((item) => item.selection.kind === "all");
+	const song_count = all_music ? all_music.song_count : 0;
+	const settings = [state.dacs, state.switching_to, state.is_scanning, song_count];
+	showSwitches();
+	// New rows each second would swallow a tap that is in progress
+	if (isSame(settings, shown_settings)) {
+		return;
+	}
+	shown_settings = settings;
+	const outputs = state.dacs.map(buildOutputRow);
+	find("outputs").replaceChildren(...(outputs.length ? outputs : [buildMessage("No DAC is connected")]));
+	find("scan").replaceChildren(buildScanRow(song_count));
+}
+
 function buildPickerRow(playlist) {
 	const has_song = playlist.files.includes(picked_song.file);
 	const count = playlist.files.length;
@@ -269,7 +331,7 @@ function buildSearchMessage() {
 	}
 	const message = buildMessage("Searching songs…");
 	message.className = "searching";
-	message.prepend(buildIcon("spinner"));
+	message.prepend(buildSpinner());
 	return [message];
 }
 
@@ -360,14 +422,19 @@ for (const icon of document.querySelectorAll("[data-icon]")) {
 }
 
 find("add").addEventListener("click", () => openPicker(state));
-find("picker-close").addEventListener("click", () => find("picker").close());
-find("picker").addEventListener("click", (event) => {
-	const box = find("picker").getBoundingClientRect();
-	const is_outside = event.clientY < box.top || event.clientY > box.bottom || event.clientX < box.left || event.clientX > box.right;
-	if (event.target === find("picker") && is_outside) {
-		find("picker").close();
-	}
-});
+for (const dialog of document.querySelectorAll("dialog")) {
+	dialog.querySelector(".done").addEventListener("click", () => dialog.close());
+	dialog.addEventListener("click", (event) => {
+		const box = dialog.getBoundingClientRect();
+		const is_outside = event.clientY < box.top || event.clientY > box.bottom || event.clientX < box.left || event.clientX > box.right;
+		if (event.target === dialog && is_outside) {
+			dialog.close();
+		}
+	});
+}
+
+find("switches").replaceChildren(...Object.entries(SCREEN_SWITCHES).map(buildSwitchRow));
+find("open-settings").addEventListener("click", () => find("settings").showModal());
 find("picker-form").addEventListener("submit", (event) => {
 	event.preventDefault();
 	changePlaylist(find("picker-name").value.trim(), "create");

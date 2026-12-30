@@ -3,7 +3,7 @@ use crate::config::{Config, Dac, Source};
 use crate::dac::{chooseCard, listCards, setLevel, Card, Fader, DEFAULT_LEVEL};
 use crate::mpd::{getField, musicDir, quote, stateFile, Error, Fields, Output, Server};
 use crate::playlists::{cleanName, loadPlaylists, savePlaylist, sortPlaylists, Playlist, SavedSong, FAVOURITES};
-use crate::settings::{readSetting, saveSetting};
+use crate::settings::{readSetting, saveSetting, ScreenSwitch};
 use crate::sources::{linkSources, listAvailable};
 use crate::tailscale;
 use serde::{Deserialize, Serialize};
@@ -150,6 +150,7 @@ pub enum Request {
 	Previous,
 	StopAirPlay,
 	PickDac(String),
+	SetScreenSwitch(ScreenSwitch, bool),
 	Rescan,
 	Quit,
 }
@@ -166,6 +167,7 @@ pub enum Update {
 	Dacs { cards: Vec<Card>, current: Option<String> },
 	Switching(Option<String>),
 	Scanning(bool),
+	ScreenSwitch(ScreenSwitch, bool),
 	Notice(String),
 	Status(Status),
 }
@@ -259,6 +261,9 @@ impl<P: Fn(Update)> Worker<P> {
 	pub fn run(mut self, requests: Receiver<Request>) {
 		// The player must start silent, so the queue from before a power cut is dropped
 		let _ = fs::remove_file(stateFile(&self.run_dir));
+		for switch in ScreenSwitch::ALL {
+			(self.publish)(Update::ScreenSwitch(switch, switch.read(&self.config.data_dir)));
+		}
 		let mut tick = 0;
 		loop {
 			if tick % TICKS_PER_CHECK == 0 {
@@ -752,7 +757,8 @@ impl<P: Fn(Update)> Worker<P> {
 			| Request::Previous
 			| Request::PlaySong(_)
 			| Request::Search { .. }
-			| Request::ChangePlaylist { .. } => {}
+			| Request::ChangePlaylist { .. }
+			| Request::SetScreenSwitch(..) => {}
 			Request::Play(_) | Request::PlayFile(_) => self.skip_to = None,
 			_ => self.finishSkip()?,
 		}
@@ -790,6 +796,12 @@ impl<P: Fn(Update)> Worker<P> {
 					self.useCard(card, self.playing.is_playing);
 				}
 				(self.publish)(Update::Switching(None));
+			}
+			Request::SetScreenSwitch(switch, is_on) => {
+				if let Err(error) = switch.save(&self.config.data_dir, is_on) {
+					eprintln!("!! could not save the {switch:?} setting: {error}");
+				}
+				(self.publish)(Update::ScreenSwitch(switch, is_on));
 			}
 			Request::Rescan => self.startUpdate()?,
 			Request::ToggleFavourite => self.toggleFavourite()?,
@@ -2017,6 +2029,15 @@ done
 				|update| matches!(update, Update::Cover(cover) if cover.starts_with(&[0xff, 0xd8])),
 			);
 		}
+
+		harness
+			.requests
+			.send(Request::SetScreenSwitch(ScreenSwitch::HomeScreen, true))
+			.unwrap();
+		harness.waitFor("the home screen", |update| {
+			*update == Update::ScreenSwitch(ScreenSwitch::HomeScreen, true)
+		});
+		assert!(ScreenSwitch::HomeScreen.read(&harness.folder.join("data")));
 
 		harness.requests.send(Request::Play(Selection::All)).unwrap();
 		let Update::Upcoming(songs) = harness.waitFor(

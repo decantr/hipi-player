@@ -16,7 +16,7 @@ mod worker;
 use backlight::setBacklight;
 use dac::Card;
 use mpd::Output;
-use settings::{readSetting, saveSetting};
+use settings::ScreenSwitch;
 use slint::{ComponentHandle, Image, ModelRc, VecModel};
 use std::net::Ipv6Addr;
 use std::path::{Path, PathBuf};
@@ -123,6 +123,16 @@ fn connectCallbacks(app: &App, requests: std::sync::mpsc::Sender<Request>) {
 	app.on_play_song(move |id| {
 		let _ = song_requests.send(Request::PlaySong(id.into()));
 	});
+	for switch in ScreenSwitch::ALL {
+		let requests = requests.clone();
+		let change = move |is_on| {
+			let _ = requests.send(Request::SetScreenSwitch(switch, is_on));
+		};
+		match switch {
+			ScreenSwitch::StatusBar => app.on_status_bar_changed(change),
+			ScreenSwitch::HomeScreen => app.on_home_changed(change),
+		}
+	}
 	app.on_pick_dac(move |id| {
 		let _ = requests.send(Request::PickDac(id.into()));
 	});
@@ -138,18 +148,8 @@ fn connectScreen(app: &App, config: &config::Config) {
 		setBacklight(Path::new(BACKLIGHTS), is_on);
 	});
 
-	app.set_shows_status_bar(readSetting(&config.data_dir, "status-bar").as_deref() != Some("off"));
-	app.set_uses_home(readSetting(&config.data_dir, "home-screen").as_deref() == Some("on"));
-	let saveSwitch = |name: &'static str| {
-		let data_dir = config.data_dir.clone();
-		move |is_on| {
-			if let Err(error) = saveSetting(&data_dir, name, if is_on { "on" } else { "off" }) {
-				eprintln!("!! could not save the {name} setting: {error}");
-			}
-		}
-	};
-	app.on_status_bar_changed(saveSwitch("status-bar"));
-	app.on_home_changed(saveSwitch("home-screen"));
+	app.set_shows_status_bar(ScreenSwitch::StatusBar.read(&config.data_dir));
+	app.set_uses_home(ScreenSwitch::HomeScreen.read(&config.data_dir));
 }
 
 fn showUpdate(app: &App, update: Update, cover: Option<cover::Pixels>) {
@@ -223,6 +223,13 @@ fn showUpdate(app: &App, update: Update, cover: Option<cover::Pixels>) {
 		Update::Switching(id) => app.set_switching_to(id.unwrap_or_default().into()),
 		Update::Scanning(is_scanning) => app.set_is_scanning(is_scanning),
 		Update::Notice(notice) => app.set_notice(notice.into()),
+		Update::ScreenSwitch(ScreenSwitch::StatusBar, is_on) => app.set_shows_status_bar(is_on),
+		Update::ScreenSwitch(ScreenSwitch::HomeScreen, is_on) => {
+			if app.get_uses_home() != is_on {
+				app.set_is_at_home(true);
+			}
+			app.set_uses_home(is_on);
+		}
 		Update::Status(status) => {
 			app.set_clock(status.clock.into());
 			app.set_uptime(status.uptime.into());
@@ -561,10 +568,28 @@ mod tests {
 		};
 		connectScreen(app, &config);
 		assert!(!app.get_uses_home() && app.get_shows_status_bar());
-		app.invoke_home_changed(true);
-		app.invoke_status_bar_changed(false);
+		ScreenSwitch::HomeScreen.save(&folder, true).unwrap();
+		ScreenSwitch::StatusBar.save(&folder, false).unwrap();
 		connectScreen(app, &config);
 		assert!(app.get_uses_home() && !app.get_shows_status_bar());
+
+		app.set_is_at_home(false);
+		showUpdate(app, Update::ScreenSwitch(ScreenSwitch::HomeScreen, true), None);
+		assert!(!app.get_is_at_home(), "nothing has changed");
+		showUpdate(app, Update::ScreenSwitch(ScreenSwitch::HomeScreen, false), None);
+		showUpdate(app, Update::ScreenSwitch(ScreenSwitch::StatusBar, true), None);
+		assert!(!app.get_uses_home() && app.get_is_at_home() && app.get_shows_status_bar());
+
+		let (requests, received) = channel();
+		connectCallbacks(app, requests);
+		app.invoke_home_changed(true);
+		app.invoke_status_bar_changed(false);
+		for expected in [(ScreenSwitch::HomeScreen, true), (ScreenSwitch::StatusBar, false)] {
+			assert!(matches!(
+				received.recv().unwrap(),
+				Request::SetScreenSwitch(switch, is_on) if (switch, is_on) == expected
+			));
+		}
 		std::fs::remove_dir_all(&folder).unwrap();
 	}
 

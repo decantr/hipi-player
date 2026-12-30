@@ -15,7 +15,10 @@
 		<section id="library" aria-label="Music">
 			<div id="shortcuts"></div>
 			<header>
-				<input id="search" type="search" placeholder="Search" aria-label="Search" autocomplete="off" autocorrect="off" enterkeyhint="search">
+				<div id="top">
+					<input id="search" type="search" placeholder="Search" aria-label="Search" autocomplete="off" autocorrect="off" enterkeyhint="search">
+					<button type="button" id="open-settings" aria-label="Settings"><i class="icon" data-icon="settings"></i></button>
+				</div>
 				<nav id="tabs">
 					<button type="button" data-tab="genres">Genres</button>
 					<button type="button" data-tab="artists">Artists</button>
@@ -72,7 +75,17 @@
 			<button>Create</button>
 		</form>
 		<p id="picker-problem" role="alert" hidden></p>
-		<button type="button" id="picker-close">Done</button>
+		<button type="button" class="done">Done</button>
+	</dialog>
+	<dialog id="settings" aria-labelledby="settings-heading">
+		<h2 id="settings-heading" tabindex="-1" autofocus>Settings</h2>
+		<h3>Output</h3>
+		<div id="outputs"></div>
+		<h3>Music</h3>
+		<div id="scan"></div>
+		<h3>The Pi's screen</h3>
+		<div id="switches"></div>
+		<button type="button" class="done">Done</button>
 	</dialog>
 </body>
 </html>

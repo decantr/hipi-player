@@ -1,3 +1,5 @@
+use crate::dac::Card;
+use crate::settings::ScreenSwitch;
 use crate::worker::{
 	Group, Playing, PlaylistChange, PlaylistGroup, Request, Selection, SongSource, UpcomingSong, Update,
 };
@@ -19,7 +21,7 @@ const HTML: &str = "text/html; charset=utf-8";
 const CSS: &str = "text/css; charset=utf-8";
 const SCRIPT: &str = "text/javascript; charset=utf-8";
 const SVG: &str = "image/svg+xml";
-const FILES: [(&str, &str, &str); 18] = [
+const FILES: [(&str, &str, &str); 19] = [
 	("/", HTML, include_str!("../web/index.html")),
 	("/style.css", CSS, include_str!("../web/style.css")),
 	("/app.js", SCRIPT, include_str!("../web/app.js")),
@@ -39,6 +41,7 @@ const FILES: [(&str, &str, &str); 18] = [
 	("/icons/play.svg", SVG, include_str!("../ui/icons/play.svg")),
 	("/icons/plus.svg", SVG, include_str!("../ui/icons/plus.svg")),
 	("/icons/previous.svg", SVG, include_str!("../ui/icons/previous.svg")),
+	("/icons/settings.svg", SVG, include_str!("../ui/icons/settings.svg")),
 	("/icons/spinner.svg", SVG, include_str!("../ui/icons/spinner.svg")),
 	("/icons/stop.svg", SVG, include_str!("../ui/icons/stop.svg")),
 	("/icons/usb.svg", SVG, include_str!("../ui/icons/usb.svg")),
@@ -57,6 +60,9 @@ enum Command {
 	Next,
 	Previous,
 	StopAirplay,
+	PickDac { id: String },
+	SetScreenSwitch { switch: ScreenSwitch, is_on: bool },
+	Rescan,
 }
 
 #[derive(Deserialize)]
@@ -79,6 +85,11 @@ struct State {
 	albums: Vec<Selection>,
 	playlists: Vec<PlaylistGroup>,
 	upcoming: Vec<UpcomingSong>,
+	dacs: Vec<Card>,
+	current_dac: Option<String>,
+	switching_to: Option<String>,
+	shows_status_bar: bool,
+	uses_home: bool,
 	cover: Vec<u8>,
 	notice: String,
 	is_scanning: bool,
@@ -139,7 +150,14 @@ impl SharedState {
 				state.upcoming = songs.clone();
 				state.upcoming_version += 1;
 			}
-			Update::Dacs { .. } | Update::Switching(_) | Update::Status(_) => return,
+			Update::Dacs { cards, current } => {
+				state.dacs = cards.clone();
+				state.current_dac = current.clone();
+			}
+			Update::Switching(id) => state.switching_to = id.clone(),
+			Update::ScreenSwitch(ScreenSwitch::StatusBar, is_on) => state.shows_status_bar = *is_on,
+			Update::ScreenSwitch(ScreenSwitch::HomeScreen, is_on) => state.uses_home = *is_on,
+			Update::Status(_) => return,
 		}
 		if matches!(
 			update,
@@ -163,7 +181,11 @@ impl SharedState {
 	fn describe(&self) -> Value {
 		let state = self.lock();
 		let playing = &state.playing;
+		let describeDac = |card: &Card| json!({"id": card.id, "name": card.name, "is_current": state.current_dac.as_ref() == Some(&card.id)});
 		json!({
+			"dacs": state.dacs.iter().map(describeDac).collect::<Vec<_>>(),
+			"switching_to": state.switching_to,
+			"screen": {"status_bar": state.shows_status_bar, "home_screen": state.uses_home},
 			"version": state.version,
 			"library_version": state.library_version,
 			"upcoming_version": state.upcoming_version,
@@ -317,6 +339,11 @@ fn runCommand(command: Command, state: &SharedState, requests: &Sender<Request>)
 		Command::Next => Request::Next,
 		Command::Previous => Request::Previous,
 		Command::StopAirplay => Request::StopAirPlay,
+		Command::PickDac { id } if state.lock().dacs.iter().all(|card| card.id != id) => return replyStatus(409),
+		Command::PickDac { id } => Request::PickDac(id),
+		Command::SetScreenSwitch { switch, is_on } => Request::SetScreenSwitch(switch, is_on),
+		Command::Rescan if state.lock().is_scanning => return replyStatus(409),
+		Command::Rescan => Request::Rescan,
 	};
 	replyStatus(if requests.send(request).is_ok() { 204 } else { 503 })
 }
@@ -471,6 +498,47 @@ mod tests {
 		let play = json!({"command": "play_song", "id": upcoming["songs"][0]["id"]});
 		assert_eq!(page.post("/api/command", &play.to_string()).0, 204);
 		assert!(matches!(page.received.recv().unwrap(), Request::PlaySong(id) if id == "7"));
+	}
+
+	#[test]
+	fn changesTheSettings() {
+		let page = Page::new();
+		let read = || serde_json::from_str::<Value>(&page.get("/api/state").1).unwrap();
+		let send = |command: Value| page.post("/api/command", &command.to_string()).0;
+		let cards = ["Audio", "PS100"].map(|id| Card {
+			id: id.into(),
+			name: format!("{id} DAC"),
+			is_usb: true,
+			has_pops: false,
+		});
+		page.state.record(&Update::Dacs {
+			cards: cards.into(),
+			current: Some("PS100".into()),
+		});
+		page.state.record(&Update::Switching(Some("Audio".into())));
+		page.state.record(&Update::ScreenSwitch(ScreenSwitch::HomeScreen, true));
+		let state = read();
+		assert_eq!(
+			state["dacs"][1],
+			json!({"id": "PS100", "name": "PS100 DAC", "is_current": true})
+		);
+		assert_eq!(state["dacs"][0]["is_current"], false);
+		assert_eq!(state["switching_to"], "Audio");
+		assert_eq!(state["screen"], json!({"status_bar": false, "home_screen": true}));
+
+		assert_eq!(send(json!({"command": "pick_dac", "id": "Unplugged"})), 409);
+		assert_eq!(send(json!({"command": "pick_dac", "id": "Audio"})), 204);
+		assert!(matches!(page.received.recv().unwrap(), Request::PickDac(id) if id == "Audio"));
+		let status_bar = json!({"command": "set_screen_switch", "switch": "status_bar", "is_on": true});
+		assert_eq!(send(status_bar), 204);
+		assert!(matches!(
+			page.received.recv().unwrap(),
+			Request::SetScreenSwitch(ScreenSwitch::StatusBar, true)
+		));
+		assert_eq!(send(json!({"command": "rescan"})), 204);
+		assert!(matches!(page.received.recv().unwrap(), Request::Rescan));
+		page.state.record(&Update::Scanning(true));
+		assert_eq!(send(json!({"command": "rescan"})), 409);
 	}
 
 	#[test]

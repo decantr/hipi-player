@@ -104,6 +104,25 @@ main {
 	gap: 12px;
 }
 
+#top {
+	display: flex;
+	gap: 8px;
+}
+
+#open-settings {
+	flex: none;
+	width: 48px;
+	height: 48px;
+	display: grid;
+	place-items: center;
+	background: var(--surface);
+	border-radius: 10px;
+}
+
+#open-settings:active {
+	background: var(--pressed);
+}
+
 #search,
 #picker-name {
 	font: inherit;
@@ -155,7 +174,7 @@ main {
 	gap: 12px;
 }
 
-.searching .icon {
+.spinning {
 	color: var(--accent);
 	animation: spin 1s linear infinite;
 }
@@ -226,6 +245,10 @@ main {
 .row:disabled {
 	opacity: 0.5;
 	cursor: default;
+}
+
+.row:has(.spinning) {
+	opacity: 1;
 }
 
 .row.current strong {
@@ -433,7 +456,7 @@ main {
 	color: var(--accent);
 }
 
-#picker {
+dialog {
 	width: min(420px, 100vw - 32px);
 	max-height: 85dvh;
 	margin: auto;
@@ -444,16 +467,16 @@ main {
 	border-radius: 14px;
 }
 
-#picker::backdrop {
+dialog::backdrop {
 	background: rgb(0 0 0 / 60%);
 }
 
-#picker h2 {
+dialog h2 {
 	font-size: 20px;
 	outline: none;
 }
 
-#picker h3 {
+dialog h3 {
 	margin: 16px 0 8px;
 	color: var(--muted);
 	font-size: 15px;
@@ -469,31 +492,63 @@ main {
 	overflow-y: auto;
 }
 
-#picker .row,
-#picker-close {
+dialog .row,
+.done {
 	background: var(--button);
 }
 
-#picker .row:focus-visible {
+dialog .row:focus-visible {
 	outline-offset: -2px;
 }
 
-#picker .row:last-child {
+dialog .row:last-child {
 	margin-bottom: 0;
 }
 
-#picker .row .icon {
+dialog .row .icon {
 	width: 24px;
 	height: 24px;
+}
+
+dialog .row .icon:first-child {
 	color: var(--muted);
 }
 
-#picker .row .icon:last-child {
-	color: var(--text);
+dialog .row[aria-pressed="true"] :is(strong, .icon:last-child) {
+	color: var(--accent);
 }
 
-#picker .row[aria-pressed="true"] :is(strong, .icon:last-child) {
-	color: var(--accent);
+.switch {
+	flex: none;
+	width: 48px;
+	height: 28px;
+	padding: 3px;
+	background: var(--background);
+	border-radius: 14px;
+	transition: background 150ms;
+}
+
+.switch::before {
+	content: "";
+	display: block;
+	width: 22px;
+	height: 22px;
+	background: var(--muted);
+	border-radius: 50%;
+	transition: translate 150ms, background 150ms;
+}
+
+[aria-checked="true"] .switch {
+	background: var(--accent);
+}
+
+[aria-checked="true"] .switch::before {
+	background: var(--background);
+	translate: 20px;
+}
+
+#outputs p {
+	color: var(--muted);
 }
 
 #picker-name {
@@ -512,14 +567,14 @@ main {
 }
 
 #picker form button,
-#picker-close {
+.done {
 	height: 48px;
 	padding: 0 16px;
 	border-radius: 10px;
 	font-weight: 600;
 }
 
-#picker-close {
+.done {
 	width: 100%;
 	margin-top: 16px;
 }

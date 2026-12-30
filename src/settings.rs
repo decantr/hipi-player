@@ -1,6 +1,34 @@
+use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenSwitch {
+	StatusBar,
+	HomeScreen,
+}
+
+impl ScreenSwitch {
+	pub const ALL: [ScreenSwitch; 2] = [ScreenSwitch::StatusBar, ScreenSwitch::HomeScreen];
+
+	fn fileName(self) -> &'static str {
+		match self {
+			ScreenSwitch::StatusBar => "status-bar",
+			ScreenSwitch::HomeScreen => "home-screen",
+		}
+	}
+
+	pub fn read(self, data_dir: &Path) -> bool {
+		let is_on_at_first = self == ScreenSwitch::StatusBar;
+		readSetting(data_dir, self.fileName()).map_or(is_on_at_first, |value| value == "on")
+	}
+
+	pub fn save(self, data_dir: &Path, is_on: bool) -> io::Result<()> {
+		saveSetting(data_dir, self.fileName(), if is_on { "on" } else { "off" })
+	}
+}
 
 pub fn readSetting(data_dir: &Path, name: &str) -> Option<String> {
 	let value = fs::read_to_string(data_dir.join(name)).ok()?.trim().to_string();
