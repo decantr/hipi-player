@@ -23,6 +23,10 @@ const PAGES: [(Page, MusicTab, &str); 12] = [
 fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let folder = std::env::args().nth(1).ok_or("usage: snapshot <folder> [cover]")?;
 	let app = App::new()?;
+	if let Some(cover) = std::env::args().nth(2) {
+		app.set_cover(Image::load_from_path(Path::new(&cover)).map_err(|_| "could not load the cover")?);
+		app.set_has_cover(true);
+	}
 	let names = [
 		"Ambient",
 		"Drum & Bass",
@@ -39,6 +43,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		artist: artist.into(),
 		title: title.into(),
 		song_count,
+		cover: app.get_cover(),
+		has_cover: app.get_has_cover() && title != "Third Stage",
 	};
 	app.set_genres(ModelRc::new(VecModel::from_iter(
 		names
@@ -88,10 +94,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 			is_current: false,
 		},
 	])));
-	if let Some(cover) = std::env::args().nth(2) {
-		app.set_cover(Image::load_from_path(Path::new(&cover)).map_err(|_| "could not load the cover")?);
-		app.set_has_cover(true);
-	}
 	let songs = [
 		("Night Drive", "Low Pass Filter"),
 		(

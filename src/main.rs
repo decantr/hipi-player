@@ -52,13 +52,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	connectScreen(&app, &config);
 
 	let thumbnails = Arc::new(Thumbnails::new(MPD_PORT, &config.data_dir));
-	let songs = connectUpcomingCovers(&app);
+	let subjects = connectCovers(&app);
 	let cover_app = app.as_weak();
 	let cover_source = thumbnails.clone();
 	thread::spawn(move || {
-		let find = |file: &str| cover_source.find(&Subject::Song { file: file.into() });
-		loadUpcomingCovers(&songs, find, |file, cover| {
-			let _ = cover_app.upgrade_in_event_loop(move |app| showUpcomingCover(&app, &file, cover));
+		let find = |subject: &Subject| cover_source.find(subject);
+		loadCovers(&subjects, find, |subject, cover| {
+			let _ = cover_app.upgrade_in_event_loop(move |app| showCover(&app, &subject, cover));
 		});
 	});
 
@@ -153,50 +153,90 @@ fn connectCallbacks(app: &App, requests: std::sync::mpsc::Sender<Request>) {
 	});
 }
 
-// Covers load only while the list is open, so that starting music does not wait for them
-fn connectUpcomingCovers(app: &App) -> Receiver<Vec<String>> {
-	let (sender, songs) = channel();
+// Covers load only while their list is open, so that starting music does not wait for them
+fn connectCovers(app: &App) -> Receiver<Vec<Subject>> {
+	let (sender, subjects) = channel();
 	let weak_app = app.as_weak();
-	app.on_load_upcoming_covers(move || {
-		let app = weak_app.unwrap();
-		let is_open = app.get_page() == Page::Upcoming;
-		let upcoming = app.get_upcoming();
-		let missing = upcoming.iter().filter(|song| is_open && !song.has_cover);
-		let _ = sender.send(missing.map(|song| song.file.into()).collect());
+	app.on_load_covers(move || {
+		let _ = sender.send(findMissingCovers(&weak_app.unwrap()));
 	});
-	songs
+	subjects
 }
 
-fn loadUpcomingCovers(
-	songs: &Receiver<Vec<String>>,
-	find: impl Fn(&str) -> Option<Vec<u8>>,
-	show: impl Fn(String, cover::Pixels),
+fn findMissingCovers(app: &App) -> Vec<Subject> {
+	let is_at_home = app.get_uses_home() && app.get_is_at_home();
+	match app.get_page() {
+		Page::Upcoming => {
+			let songs = app.get_upcoming();
+			let missing = songs.iter().filter(|song| !song.has_cover);
+			missing.map(|song| Subject::Song { file: song.file.into() }).collect()
+		}
+		Page::Music if app.get_tab() == MusicTab::Albums && !is_at_home => {
+			let shown = app.global::<ShownTiles>();
+			let first = shown.get_first() as usize;
+			let albums = app.get_albums();
+			let rows = first..first + shown.get_count() as usize;
+			let missing = rows
+				.filter_map(|row| albums.row_data(row))
+				.filter(|album| !album.has_cover);
+			missing.map(|album| buildSubject(&album)).collect()
+		}
+		_ => Vec::new(),
+	}
+}
+
+fn buildSubject(album: &MusicItem) -> Subject {
+	Subject::Album {
+		album: album.name.to_string(),
+		artist: album.artist.to_string(),
+	}
+}
+
+fn loadCovers(
+	subjects: &Receiver<Vec<Subject>>,
+	find: impl Fn(&Subject) -> Option<Vec<u8>>,
+	show: impl Fn(Subject, cover::Pixels),
 ) {
 	let mut waiting = Vec::new().into_iter();
 	loop {
-		if let Some(newest) = songs.try_iter().last() {
+		if let Some(newest) = subjects.try_iter().last() {
 			waiting = newest.into_iter();
 		}
-		let Some(file) = waiting.next() else {
-			match songs.recv() {
+		let Some(subject) = waiting.next() else {
+			match subjects.recv() {
 				Ok(newest) => waiting = newest.into_iter(),
 				Err(_) => return,
 			}
 			continue;
 		};
-		if let Some(cover) = find(&file).and_then(|data| cover::decodeCover(&data)) {
-			show(file, cover);
+		if let Some(cover) = find(&subject).and_then(|data| cover::decodeCover(&data)) {
+			show(subject, cover);
 		}
 	}
 }
 
-fn showUpcomingCover(app: &App, file: &str, cover: cover::Pixels) {
-	let songs = app.get_upcoming();
+fn showCover(app: &App, subject: &Subject, cover: cover::Pixels) {
 	let cover = Image::from_rgb8(cover);
-	for (row, mut song) in songs.iter().enumerate().filter(|(_, song)| song.file == file) {
-		song.cover = cover.clone();
-		song.has_cover = true;
-		songs.set_row_data(row, song);
+	match subject {
+		Subject::Song { file } => {
+			let songs = app.get_upcoming();
+			for (row, mut song) in songs.iter().enumerate().filter(|(_, song)| song.file == file) {
+				song.cover = cover.clone();
+				song.has_cover = true;
+				songs.set_row_data(row, song);
+			}
+		}
+		Subject::Album { album, artist } => {
+			let albums = app.get_albums();
+			let row = albums
+				.iter()
+				.position(|item| item.name == album && item.artist == artist);
+			if let Some((row, mut item)) = row.and_then(|row| Some((row, albums.row_data(row)?))) {
+				item.cover = cover;
+				item.has_cover = true;
+				albums.set_row_data(row, item);
+			}
+		}
 	}
 }
 
@@ -337,7 +377,7 @@ fn buildMusicItem(selection: &Selection) -> MusicItem {
 		name: name.into(),
 		artist: artist.into(),
 		title: selection.title().into(),
-		song_count: 0,
+		..Default::default()
 	}
 }
 
@@ -445,14 +485,19 @@ mod tests {
 		assert!(app.get_page() == Page::Playing);
 	}
 
+	fn buildSongs(files: &[&str]) -> Vec<Subject> {
+		let build = |file: &&str| Subject::Song { file: file.to_string() };
+		files.iter().map(build).collect()
+	}
+
 	#[test]
 	fn loadsCoversWhileUpcomingIsOpen() {
 		let screen = Screen::new();
 		let app = &screen.app;
-		let songs = connectUpcomingCovers(app);
+		let subjects = connectCovers(app);
 		let readNewest = || {
 			screen.wait(Duration::from_millis(20));
-			songs.try_iter().last()
+			subjects.try_iter().last()
 		};
 		let show = |files: &[&str]| {
 			let build = |file: &&str| worker::UpcomingSong {
@@ -469,18 +514,88 @@ mod tests {
 		show(&["one", "two", "one"]);
 		assert_eq!(readNewest(), Some(vec![]), "the list is closed");
 		app.set_page(Page::Upcoming);
-		assert_eq!(readNewest(), Some(vec!["one".into(), "two".into(), "one".into()]));
+		assert_eq!(readNewest(), Some(buildSongs(&["one", "two", "one"])));
 		let cover = cover::Pixels::new(96, 96);
-		showUpcomingCover(app, "one", cover.clone());
-		showUpcomingCover(app, "gone", cover);
+		for subject in buildSongs(&["one", "gone"]) {
+			showCover(app, &subject, cover.clone());
+		}
 		assert_eq!(findShown(), [true, false, true]);
 		assert_eq!(readNewest(), None, "a new cover does not start the list again");
 
 		show(&["two", "three", "one"]);
 		assert_eq!(findShown(), [false, false, true]);
-		assert_eq!(readNewest(), Some(vec!["two".into(), "three".into()]));
+		assert_eq!(readNewest(), Some(buildSongs(&["two", "three"])));
 		app.set_page(Page::Playing);
 		assert_eq!(readNewest(), Some(vec![]));
+	}
+
+	#[test]
+	fn loadsCoversOfTheAlbumsOnTheScreen() {
+		let screen = Screen::new();
+		let app = &screen.app;
+		let subjects = connectCovers(app);
+		let readNewest = || {
+			for _ in 0..3 {
+				// The list is only built when the window draws or gets an event
+				screen.window.dispatch_event(WindowEvent::PointerExited);
+				screen.wait(Duration::from_millis(20));
+			}
+			subjects.try_iter().last()
+		};
+		let build = |index: usize| Selection::Album {
+			title: format!("Album {}", index / 2),
+			artist: format!("Artist {}", index % 2),
+		};
+		let find = |rows: std::ops::Range<usize>| -> Option<Vec<Subject>> {
+			Some(rows.map(|row| buildSubject(&buildMusicItem(&build(row)))).collect())
+		};
+		let show = || showUpdate(app, Update::Albums((0..865).map(build).collect()), None);
+		app.set_all_music_count(3000);
+		show();
+		assert_eq!(readNewest(), Some(vec![]), "another tab is open");
+		app.set_tab(MusicTab::Albums);
+		let count = {
+			let newest = readNewest().unwrap();
+			assert!((8..=14).contains(&newest.len()), "asked for {}", newest.len());
+			assert_eq!(Some(&newest), find(0..newest.len()).as_ref());
+			newest.len()
+		};
+
+		let cover = cover::Pixels::new(96, 96);
+		showCover(app, &find(3..4).unwrap()[0], cover);
+		let albums = app.get_albums();
+		assert!(albums
+			.iter()
+			.enumerate()
+			.all(|(row, album)| album.has_cover == (row == 3)));
+		assert_eq!(readNewest(), None, "a new cover does not start the list again");
+
+		app.set_tab(MusicTab::Genres);
+		readNewest();
+		app.set_tab(MusicTab::Albums);
+		let newest = readNewest().unwrap();
+		assert_eq!(newest.len(), count - 1, "a cover on the screen does not load again");
+
+		screen.drag(200.0, 320.0, 120.0);
+		let newest = readNewest().unwrap();
+		let first = app.global::<ShownTiles>().get_first() as usize;
+		assert!(first > 3);
+		assert_eq!(Some(newest), find(first..first + count));
+
+		show();
+		assert_eq!(readNewest(), find(first..first + count), "a scan can bring new covers");
+		app.set_page(Page::Settings);
+		assert_eq!(readNewest(), Some(vec![]));
+		app.set_page(Page::Music);
+		assert_eq!(readNewest(), find(0..count));
+		app.set_tab(MusicTab::Genres);
+		assert_eq!(readNewest(), Some(vec![]));
+
+		app.set_uses_home(true);
+		app.set_tab(MusicTab::Albums);
+		assert_eq!(readNewest(), Some(vec![]), "the home screen hides the list");
+		app.set_is_at_home(false);
+		assert!(readNewest().is_some_and(|newest| !newest.is_empty()));
 	}
 
 	#[test]
@@ -489,13 +604,13 @@ mod tests {
 		image::RgbImage::new(96, 96)
 			.write_to(&mut data, image::ImageFormat::Png)
 			.unwrap();
-		let (sender, songs) = channel();
+		let (sender, subjects) = channel();
 		let sender = std::cell::RefCell::new(Some(sender));
-		let build = |files: &[&str]| files.iter().map(|file| file.to_string()).collect::<Vec<_>>();
-		let send = |files| sender.borrow().as_ref().unwrap().send(build(files)).unwrap();
+		let send = |files| sender.borrow().as_ref().unwrap().send(buildSongs(files)).unwrap();
 		send(&["one", "none", "two", "three"]);
-		let find = |file: &str| {
-			match file {
+		let find = |subject: &Subject| {
+			let Subject::Song { file } = subject else { return None };
+			match file.as_str() {
 				"two" => send(&["four"]),
 				"four" => drop(sender.take()),
 				_ => (),
@@ -503,8 +618,8 @@ mod tests {
 			(file != "none").then(|| data.get_ref().clone())
 		};
 		let shown = std::cell::RefCell::new(Vec::new());
-		loadUpcomingCovers(&songs, find, |file, _| shown.borrow_mut().push(file));
-		assert_eq!(*shown.borrow(), ["one", "two", "four"]);
+		loadCovers(&subjects, find, |subject, _| shown.borrow_mut().push(subject));
+		assert_eq!(*shown.borrow(), buildSongs(&["one", "two", "four"]));
 	}
 
 	#[test]
