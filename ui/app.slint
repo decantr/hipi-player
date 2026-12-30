@@ -498,6 +498,7 @@ component MusicPage {
 component PlayingPage {
 	in property <image> cover;
 	in property <bool> has-cover;
+	in property <bool> is-cover-old;
 	in property <bool> is-playing;
 	in property <string> song-title;
 	in property <string> song-artist;
@@ -550,6 +551,8 @@ component PlayingPage {
 					height: 100%;
 					source: root.cover;
 					image-fit: ImageFit.cover;
+					opacity: root.is-cover-old ? 0.2 : 1;
+					animate opacity { duration: 150ms; }
 				}
 
 				if !root.has-cover: Image {
@@ -879,6 +882,7 @@ export component App inherits Window {
 	in property <bool> is-airplay;
 	in property <bool> is-favourite;
 	in property <bool> is-playing;
+	in property <string> song-file;
 	in property <string> song-title;
 	in property <string> song-artist;
 	in property <string> song-album;
@@ -888,6 +892,7 @@ export component App inherits Window {
 	in property <int> duration;
 	in property <image> cover;
 	in property <bool> has-cover;
+	in property <bool> is-cover-old;
 	in property <string> clock;
 	in property <string> uptime;
 	in property <string> dac-name;
@@ -1066,6 +1071,7 @@ export component App inherits Window {
 					height: 100%;
 					cover: root.cover;
 					has-cover: root.has-cover;
+					is-cover-old: root.is-cover-old;
 					is-playing: root.is-playing;
 					song-title: root.song-title;
 					song-artist: root.song-artist;

@@ -181,6 +181,10 @@ fn showUpdate(app: &App, update: Update, cover: Option<cover::Pixels>) {
 		}
 		Update::Playing(playing) => {
 			app.set_has_song(!playing.file.is_empty());
+			if app.get_song_file() != playing.file {
+				app.set_is_cover_old(true);
+				app.set_song_file(playing.file.into());
+			}
 			app.set_is_airplay(playing.is_airplay);
 			app.set_is_favourite(playing.is_favourite);
 			app.set_song_title(playing.title.into());
@@ -203,6 +207,7 @@ fn showUpdate(app: &App, update: Update, cover: Option<cover::Pixels>) {
 			}))));
 		}
 		Update::Cover(_) => {
+			app.set_is_cover_old(false);
 			app.set_has_cover(cover.is_some());
 			app.set_cover(cover.map(Image::from_rgb8).unwrap_or_default());
 		}
@@ -422,6 +427,30 @@ mod tests {
 			assert!(app.get_page() == Page::Playing);
 			app.set_page(Page::Music);
 		}
+	}
+
+	#[test]
+	fn dimsTheCoverUntilTheNextOneArrives() {
+		let screen = Screen::new();
+		let app = &screen.app;
+		let play = |file: &str, elapsed| {
+			let playing = worker::Playing {
+				file: file.into(),
+				elapsed,
+				..Default::default()
+			};
+			showUpdate(app, Update::Playing(playing), None);
+		};
+		play("USB/one.mp3", 0);
+		showUpdate(app, Update::Cover(Vec::new()), None);
+		play("USB/one.mp3", 1);
+		assert!(!app.get_is_cover_old(), "the song is still the same");
+		play("USB/two.mp3", 0);
+		assert!(app.get_is_cover_old());
+		play("USB/two.mp3", 1);
+		assert!(app.get_is_cover_old(), "its cover has not arrived yet");
+		showUpdate(app, Update::Cover(Vec::new()), None);
+		assert!(!app.get_is_cover_old());
 	}
 
 	#[test]
