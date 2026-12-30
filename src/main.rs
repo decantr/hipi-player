@@ -171,24 +171,32 @@ fn findMissingCovers(app: &App) -> Vec<Subject> {
 			let missing = songs.iter().filter(|song| !song.has_cover);
 			missing.map(|song| Subject::Song { file: song.file.into() }).collect()
 		}
-		Page::Music if app.get_tab() == MusicTab::Albums && !is_at_home => {
+		Page::Music if !is_at_home => {
+			let items = match app.get_tab() {
+				MusicTab::Albums => app.get_albums(),
+				MusicTab::Playlists => app.get_playlists(),
+				_ => return Vec::new(),
+			};
 			let shown = app.global::<ShownTiles>();
 			let first = shown.get_first() as usize;
-			let albums = app.get_albums();
 			let rows = first..first + shown.get_count() as usize;
 			let missing = rows
-				.filter_map(|row| albums.row_data(row))
-				.filter(|album| !album.has_cover);
-			missing.map(|album| buildSubject(&album)).collect()
+				.filter_map(|row| items.row_data(row))
+				.filter(|item| !item.has_cover);
+			missing.map(|item| buildSubject(&item)).collect()
 		}
 		_ => Vec::new(),
 	}
 }
 
-fn buildSubject(album: &MusicItem) -> Subject {
+fn buildSubject(item: &MusicItem) -> Subject {
+	let name = item.name.to_string();
+	if item.kind == MusicKind::Playlist {
+		return Subject::Playlist { playlist: name };
+	}
 	Subject::Album {
-		album: album.name.to_string(),
-		artist: album.artist.to_string(),
+		album: name,
+		artist: item.artist.to_string(),
 	}
 }
 
@@ -217,7 +225,7 @@ fn loadCovers(
 
 fn showCover(app: &App, subject: &Subject, cover: cover::Pixels) {
 	let cover = Image::from_rgb8(cover);
-	match subject {
+	let items = match subject {
 		Subject::Song { file } => {
 			let songs = app.get_upcoming();
 			for (row, mut song) in songs.iter().enumerate().filter(|(_, song)| song.file == file) {
@@ -225,18 +233,19 @@ fn showCover(app: &App, subject: &Subject, cover: cover::Pixels) {
 				song.has_cover = true;
 				songs.set_row_data(row, song);
 			}
+			return;
 		}
-		Subject::Album { album, artist } => {
-			let albums = app.get_albums();
-			let row = albums
-				.iter()
-				.position(|item| item.name == album && item.artist == artist);
-			if let Some((row, mut item)) = row.and_then(|row| Some((row, albums.row_data(row)?))) {
-				item.cover = cover;
-				item.has_cover = true;
-				albums.set_row_data(row, item);
-			}
-		}
+		Subject::Album { .. } => app.get_albums(),
+		Subject::Playlist { .. } => app.get_playlists(),
+	};
+	let found = items
+		.iter()
+		.enumerate()
+		.find(|(_, item)| buildSubject(item) == *subject);
+	if let Some((row, mut item)) = found {
+		item.cover = cover;
+		item.has_cover = true;
+		items.set_row_data(row, item);
 	}
 }
 
@@ -596,6 +605,34 @@ mod tests {
 		assert_eq!(readNewest(), Some(vec![]), "the home screen hides the list");
 		app.set_is_at_home(false);
 		assert!(readNewest().is_some_and(|newest| !newest.is_empty()));
+	}
+
+	#[test]
+	fn loadsPlaylistIcons() {
+		let screen = Screen::new();
+		let app = &screen.app;
+		let subjects = connectCovers(app);
+		let show = |names: &[&str]| {
+			let build = |name: &&str| worker::PlaylistGroup {
+				name: name.to_string(),
+				song_count: 0,
+				songs: Vec::new(),
+			};
+			showUpdate(app, Update::Playlists(names.iter().map(build).collect()), None);
+			screen.window.dispatch_event(WindowEvent::PointerExited);
+			screen.wait(Duration::from_millis(20));
+			subjects.try_iter().last()
+		};
+		let party = || Subject::Playlist {
+			playlist: "Party".into(),
+		};
+		app.set_all_music_count(5);
+		app.set_tab(MusicTab::Playlists);
+		show(&["Best", "Party"]);
+		showCover(app, &party(), cover::Pixels::new(96, 96));
+		let shown: Vec<_> = app.get_playlists().iter().map(|item| item.has_cover).collect();
+		assert_eq!(shown, [false, true]);
+		assert_eq!(show(&["Party"]), Some(vec![party()]), "its songs may have changed");
 	}
 
 	#[test]

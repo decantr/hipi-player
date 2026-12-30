@@ -9,6 +9,7 @@ use crate::worker::{
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{Cursor, Read};
 use std::net::SocketAddr;
 use std::sync::mpsc::{channel, Sender};
@@ -297,6 +298,11 @@ fn describeItem(selection: &Selection, song_count: Option<u32>) -> Value {
 fn describePlaylist(playlist: &PlaylistGroup) -> Value {
 	let mut item = describeItem(&selectPlaylist(playlist), Some(playlist.song_count));
 	item["songs"] = json!(playlist.songs);
+	let mut version = DefaultHasher::new();
+	for song in &playlist.songs {
+		(&song.file, song.is_available).hash(&mut version);
+	}
+	item["icon"] = json!({ "playlist": playlist.name, "version": format!("{:x}", version.finish()) });
 	item
 }
 
@@ -555,6 +561,29 @@ mod tests {
 	}
 
 	#[test]
+	fn asksForANewIconWhenAPlaylistChanges() {
+		let findIcon = |files: &[&str]| {
+			let song = |file: &&str| crate::worker::ListedSong {
+				file: file.to_string(),
+				title: String::new(),
+				artist: String::new(),
+				seconds: 0,
+				is_available: true,
+			};
+			let playlist = PlaylistGroup {
+				name: "Party".into(),
+				song_count: 2,
+				songs: files.iter().map(song).collect(),
+			};
+			describePlaylist(&playlist)["icon"].clone()
+		};
+		let icon = findIcon(&["one", "two"]);
+		assert_eq!(icon["playlist"], "Party");
+		assert_eq!(icon, findIcon(&["one", "two"]));
+		assert_ne!(icon, findIcon(&["two", "one"]));
+	}
+
+	#[test]
 	fn servesThePageAndItsState() {
 		let page = Page::new();
 		for (path, ..) in FILES {
@@ -572,6 +601,12 @@ mod tests {
 		assert_eq!(
 			readSubject("album=4&artist=AC%2FDC"),
 			Some(Subject::Album { album, artist })
+		);
+		assert_eq!(
+			readSubject("playlist=Party&version=1f"),
+			Some(Subject::Playlist {
+				playlist: "Party".into()
+			})
 		);
 
 		let selection = Selection::Album {

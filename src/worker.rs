@@ -1480,7 +1480,7 @@ impl<P: Fn(Update)> Worker<P> {
 	}
 }
 
-fn playlistDir(data_dir: &Path) -> PathBuf {
+pub fn playlistDir(data_dir: &Path) -> PathBuf {
 	data_dir.join("playlists")
 }
 
@@ -2435,6 +2435,34 @@ done
 		for file in ["USB/six.opus", "USB/gone.mp3", "USB", "", "../data/dac"] {
 			assert_eq!(findCover(file), None, "{file}");
 		}
+		let findIcon = |files: &[&str]| {
+			let song = |file: &&str| SavedSong {
+				file: file.to_string(),
+				..Default::default()
+			};
+			let playlist = Playlist {
+				name: "Icon".into(),
+				songs: files.iter().map(song).collect(),
+			};
+			let playlists = folder.join("data/playlists");
+			savePlaylist(&playlists, &playlist).unwrap();
+			let icon = thumbnails.find(&Subject::Playlist {
+				playlist: "Icon".into(),
+			});
+			deletePlaylist(&playlists, "Icon").unwrap();
+			icon
+		};
+		let pattern = findIcon(&[]);
+		assert!(pattern.is_some() && pattern != Some(cover.clone()));
+		assert_eq!(findIcon(&["USB/six.opus"]), pattern);
+		assert_eq!(
+			findIcon(&["USB/six.opus", "USB/one.mp3", "USB/three.m4a"]),
+			Some(cover.clone())
+		);
+		let unknown = Subject::Playlist {
+			playlist: "../dac".into(),
+		};
+		assert_eq!(thumbnails.find(&unknown), None);
 		for entry in fs::read_dir(folder.join("data/covers")).unwrap() {
 			fs::write(entry.unwrap().path(), "").unwrap();
 		}

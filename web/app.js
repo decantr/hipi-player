@@ -205,6 +205,7 @@ function buildMusicRow(item) {
 function buildPlaylistRow(playlist) {
 	const row = buildRow(playlist, () => openPlaylist(playlist.title));
 	row.append(buildIcon("forward"));
+	addCover(row, playlist.icon);
 	return row;
 }
 
