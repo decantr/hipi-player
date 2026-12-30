@@ -5,6 +5,7 @@ const SEARCH_DELAY = 250;
 const MESSAGE_TIME = 6000;
 const SCROLL_EDGE = 60;
 const SCROLL_STEP = 8;
+const COVER_LIMIT = 2;
 const SHORTCUTS = ["all", "favourites"];
 const SCREEN_SWITCHES = { status_bar: "Status bar", home_screen: "Home screen" };
 
@@ -18,6 +19,7 @@ let tab = "genres";
 let open_name = null;
 let is_adding = false;
 let shown_playlist;
+let loading_covers = 0;
 let dragged;
 let undo;
 let message_timer;
@@ -52,6 +54,8 @@ async function update(seen_version) {
 	const new_state = await ask(seen_version ? `/api/state?after=${seen_version}` : "/api/state");
 	if (new_state.library_version !== library.version) {
 		library = await ask("/api/library");
+		// A song that had no cover can have one after a scan
+		known_covers.forEach((has_cover, address) => has_cover || known_covers.delete(address));
 		state = new_state;
 		showResults();
 		showPlaylist();
@@ -192,6 +196,9 @@ function startMusic(command, details) {
 function buildMusicRow(item) {
 	const row = buildRow(item, () => startMusic("play", { selection: item.selection }));
 	row.disabled = item.song_count === 0;
+	if (item.selection.kind === "album") {
+		addCover(row, { album: item.selection.value.title, artist: item.selection.value.artist });
+	}
 	return row;
 }
 
@@ -217,8 +224,73 @@ function buildSongRow(song) {
 	add.ariaLabel = `Add ${song.title} to playlist`;
 	add.append(buildIcon("plus"));
 	add.addEventListener("click", () => openPicker(song));
-	box.append(buildRow(song, () => startMusic("play_file", { file: song.file })), add);
+	const row = buildRow(song, () => startMusic("play_file", { file: song.file }));
+	addCover(row, { file: song.file });
+	box.append(row, add);
 	return box;
+}
+
+// Only two at a time, because a browser opens few connections and a tap needs one
+const cover_queue = new Set();
+const known_covers = new Map();
+const cover_watcher = new IntersectionObserver((entries) => {
+	for (const { target, isIntersecting } of entries) {
+		if (isIntersecting) {
+			cover_queue.add(target);
+		} else {
+			cover_queue.delete(target);
+		}
+	}
+	loadCovers();
+});
+
+function addCover(row, song) {
+	const cover = document.createElement("div");
+	cover.className = "thumbnail";
+	const image = document.createElement("img");
+	image.alt = "";
+	image.hidden = true;
+	cover.append(buildIcon("note"), image);
+	row.prepend(cover);
+	if (!song) {
+		return;
+	}
+	const address = `/api/thumbnail?${new URLSearchParams(song)}`;
+	cover.dataset.address = address;
+	if (known_covers.get(address)) {
+		image.src = address;
+		image.hidden = false;
+	} else if (!known_covers.has(address)) {
+		cover_watcher.observe(cover);
+	}
+}
+
+function loadCovers() {
+	for (const cover of cover_queue) {
+		if (loading_covers === COVER_LIMIT) {
+			return;
+		}
+		cover_queue.delete(cover);
+		cover_watcher.unobserve(cover);
+		if (cover.isConnected) {
+			loadCover(cover);
+		}
+	}
+}
+
+function loadCover(cover) {
+	const { address } = cover.dataset;
+	const image = cover.querySelector("img");
+	const finish = (has_cover) => {
+		loading_covers -= 1;
+		known_covers.set(address, has_cover);
+		image.hidden = !has_cover;
+		loadCovers();
+	};
+	loading_covers += 1;
+	image.addEventListener("load", () => finish(true), { once: true });
+	image.addEventListener("error", () => finish(false), { once: true });
+	image.src = address;
 }
 
 function buildIcon(name) {
@@ -342,6 +414,7 @@ function showUpcoming() {
 			send("play_song", { id: song.id });
 			find("playing").scrollTop = 0;
 		});
+		addCover(row, { file: song.file });
 		return buildListedRow(upcoming_list, song.id, song, row);
 	});
 	find("upcoming-songs").replaceChildren(...rows);
@@ -474,6 +547,7 @@ function showPlaylist() {
 		const row = buildRow(item, () => startMusic("play_in_order", { selection: playlist.selection, file: song.file }));
 		row.disabled = !song.is_available;
 		row.classList.toggle("current", song.file === playing_file);
+		addCover(row, song.is_available && { file: song.file });
 		return buildListedRow(playlist_list, song.file, song, row);
 	});
 	find("playlist-songs").replaceChildren(...(rows.length ? rows : [buildMessage("No songs yet")]));
@@ -714,6 +788,7 @@ function buildAddingRow(playlist, song) {
 	});
 	row.ariaPressed = String(has_song);
 	row.append(buildIcon(has_song ? "check" : "plus"));
+	addCover(row, { file: song.file });
 	return row;
 }
 

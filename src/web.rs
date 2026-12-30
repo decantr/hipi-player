@@ -2,6 +2,7 @@ use crate::dac::Card;
 use crate::playlists::FAVOURITES;
 use crate::search::{Index, Query};
 use crate::settings::ScreenSwitch;
+use crate::thumbnails::{Subject, Thumbnails};
 use crate::worker::{
 	Group, Playing, PlaylistChange, PlaylistGroup, QueueChange, Request, Selection, SongSource, UpcomingSong, Update,
 };
@@ -307,16 +308,23 @@ fn selectPlaylist(playlist: &PlaylistGroup) -> Selection {
 	}
 }
 
-pub fn startServer(address: SocketAddr, state: Arc<SharedState>, requests: Sender<Request>) -> Result<u16, String> {
+pub fn startServer(
+	address: SocketAddr,
+	state: Arc<SharedState>,
+	thumbnails: Thumbnails,
+	requests: Sender<Request>,
+) -> Result<u16, String> {
+	let thumbnails = Arc::new(thumbnails);
 	let server = Server::http(address).map_err(|error| error.to_string())?;
 	let port = server.server_addr().to_ip().map_or(0, |address| address.port());
 	thread::spawn(move || {
 		for mut request in server.incoming_requests() {
 			let state = state.clone();
+			let thumbnails = thumbnails.clone();
 			let requests = requests.clone();
 			// A phone that leaves the network in the middle of a cover must not hold up the others
 			thread::spawn(move || {
-				let reply = answer(&mut request, &state, &requests);
+				let reply = answer(&mut request, &state, &thumbnails, &requests);
 				let _ = request.respond(reply);
 			});
 		}
@@ -324,7 +332,12 @@ pub fn startServer(address: SocketAddr, state: Arc<SharedState>, requests: Sende
 	Ok(port)
 }
 
-fn answer(request: &mut tiny_http::Request, state: &SharedState, requests: &Sender<Request>) -> Reply {
+fn answer(
+	request: &mut tiny_http::Request,
+	state: &SharedState,
+	thumbnails: &Thumbnails,
+	requests: &Sender<Request>,
+) -> Reply {
 	let method = request.method().clone();
 	let (path, query) = request.url().split_once('?').unwrap_or((request.url(), ""));
 	let seen_version = query.strip_prefix("after=").and_then(|version| version.parse().ok());
@@ -338,6 +351,10 @@ fn answer(request: &mut tiny_http::Request, state: &SharedState, requests: &Send
 		}
 		(Method::Get, "/api/library") => replyJson(&state.describeLibrary()),
 		(Method::Get, "/api/upcoming") => replyJson(&state.describeUpcoming()),
+		(Method::Get, "/api/thumbnail") => match readSubject(query) {
+			Some(subject) => replyCover(thumbnails.find(&subject).unwrap_or_default()),
+			None => replyStatus(400),
+		},
 		(Method::Get, "/api/cover") => replyCover(state.lock().cover.clone()),
 		(Method::Post, "/api/command") => match readBody(request) {
 			Ok(command) => runCommand(command, state, requests),
@@ -450,6 +467,12 @@ fn sendChange(
 	}
 }
 
+fn readSubject(query: &str) -> Option<Subject> {
+	let pairs = form_urlencoded::parse(query.as_bytes()).into_owned();
+	let fields: serde_json::Map<_, _> = pairs.map(|(name, value)| (name, value.into())).collect();
+	serde_json::from_value(fields.into()).ok()
+}
+
 fn replyCover(cover: Vec<u8>) -> Reply {
 	match image::guess_format(&cover) {
 		// The page asks for each cover with its version in the address
@@ -514,7 +537,8 @@ mod tests {
 		fn new() -> Self {
 			let state = Arc::new(SharedState::new());
 			let (requests, received) = channel();
-			let port = startServer(([127, 0, 0, 1], 0).into(), state.clone(), requests).unwrap();
+			let thumbnails = Thumbnails::new(0, std::path::Path::new("nowhere"));
+			let port = startServer(([127, 0, 0, 1], 0).into(), state.clone(), thumbnails, requests).unwrap();
 			Page { port, state, received }
 		}
 
@@ -539,6 +563,17 @@ mod tests {
 		}
 		assert_eq!(page.get("/../Cargo.toml").0, 404);
 		assert_eq!(page.get("/api/cover").0, 404);
+		assert_eq!(page.get("/api/thumbnail").0, 400);
+		assert_eq!(page.get("/api/thumbnail?file=a").0, 404);
+		let (file, album, artist) = ("A & B/50%é.mp3".into(), "4".into(), "AC/DC".into());
+		assert_eq!(
+			readSubject("file=A+%26+B%2F50%25%C3%A9.mp3"),
+			Some(Subject::Song { file })
+		);
+		assert_eq!(
+			readSubject("album=4&artist=AC%2FDC"),
+			Some(Subject::Album { album, artist })
+		);
 
 		let selection = Selection::Album {
 			title: "4".into(),
@@ -571,6 +606,7 @@ mod tests {
 		let old_version = read("/api/state")["upcoming_version"].clone();
 		page.state.record(&Update::Upcoming(vec![UpcomingSong {
 			id: "7".into(),
+			file: "USB/urgent.mp3".into(),
 			title: "Urgent".into(),
 			artist: "Foreigner".into(),
 			seconds: 270,

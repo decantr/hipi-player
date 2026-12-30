@@ -11,6 +11,7 @@ mod search;
 mod settings;
 mod sources;
 mod tailscale;
+mod thumbnails;
 mod web;
 mod worker;
 
@@ -25,6 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
 use std::sync::Arc;
 use std::thread;
+use thumbnails::Thumbnails;
 use web::SharedState;
 use worker::{Group, Request, Selection, SongSource, Update, Worker};
 
@@ -53,7 +55,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	if let Some(port) = config.web_port {
 		// This also takes IPv4
 		let address = (Ipv6Addr::UNSPECIFIED, port).into();
-		if let Err(error) = web::startServer(address, state.clone(), requests.clone()) {
+		let thumbnails = Thumbnails::new(MPD_PORT, &config.data_dir);
+		if let Err(error) = web::startServer(address, state.clone(), thumbnails, requests.clone()) {
 			eprintln!("!! the web page is off, could not open port {port}: {error}");
 		}
 	}

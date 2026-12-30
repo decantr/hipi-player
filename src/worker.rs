@@ -85,6 +85,7 @@ pub struct Group {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct UpcomingSong {
 	pub id: String,
+	pub file: String,
 	pub title: String,
 	pub artist: String,
 	pub seconds: u32,
@@ -1644,6 +1645,7 @@ fn readSongs(fields: &Fields) -> Vec<UpcomingSong> {
 		.chunk_by(|_, (key, _)| key != "file")
 		.map(|song| UpcomingSong {
 			id: getField(song, "Id").unwrap_or_default().to_string(),
+			file: getField(song, "file").unwrap_or_default().to_string(),
 			title: readTitle(song),
 			artist: getField(song, "Artist").unwrap_or_default().to_string(),
 			seconds: readSeconds(song),
@@ -1717,6 +1719,7 @@ mod tests {
 	use super::*;
 	use crate::airplay::pauseMusic;
 	use crate::config::Source;
+	use crate::thumbnails::{Subject, Thumbnails};
 	use std::io::{Read, Write};
 	use std::net::TcpStream;
 	use std::os::unix::fs::PermissionsExt;
@@ -2414,6 +2417,29 @@ done
 		) else {
 			unreachable!()
 		};
+		let thumbnails = Thumbnails::new(TEST_PORT, &folder.join("data"));
+		let findCover = |file: &str| thumbnails.find(&Subject::Song { file: file.into() });
+		let countCovers = || fs::read_dir(folder.join("data/covers")).unwrap().count();
+		let cover = findCover("USB/one.mp3").unwrap();
+		assert_eq!(image::load_from_memory(&cover).unwrap().width(), 96);
+		assert_eq!(findCover("USB/two.mp3"), Some(cover.clone()));
+		assert_eq!(countCovers(), 1);
+		let album = |artist: &str| Subject::Album {
+			album: "Tones".into(),
+			artist: artist.into(),
+		};
+		assert_eq!(thumbnails.find(&album("The Sines")), Some(cover.clone()));
+		assert_eq!(thumbnails.find(&album("Someone")), None);
+		assert!(findCover("USB/three.m4a").is_some_and(|other| other != cover));
+		assert_eq!(countCovers(), 2);
+		for file in ["USB/six.opus", "USB/gone.mp3", "USB", "", "../data/dac"] {
+			assert_eq!(findCover(file), None, "{file}");
+		}
+		for entry in fs::read_dir(folder.join("data/covers")).unwrap() {
+			fs::write(entry.unwrap().path(), "").unwrap();
+		}
+		assert_eq!(findCover("USB/one.mp3"), Some(cover));
+
 		let changeQueue = |change| {
 			let (reply, result) = channel();
 			harness.requests.send(Request::ChangeQueue { change, reply }).unwrap();
