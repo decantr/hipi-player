@@ -60,7 +60,7 @@ pub struct Group {
 	pub song_count: u32,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct UpcomingSong {
 	pub id: String,
 	pub title: String,

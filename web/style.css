@@ -133,7 +133,8 @@ main {
 	color: var(--background);
 }
 
-#results h2 {
+#results h2,
+#upcoming h2 {
 	font-size: 15px;
 	color: var(--muted);
 	margin: 16px 0 8px;
@@ -359,6 +360,10 @@ main {
 	font-weight: 600;
 }
 
+#upcoming {
+	margin-top: 24px;
+}
+
 #mini {
 	display: flex;
 	background: var(--surface);
@@ -409,8 +414,13 @@ main {
 		background: var(--surface);
 	}
 
-	#cover {
+	#cover,
+	#upcoming .row {
 		background: var(--button);
+	}
+
+	#upcoming .row:active {
+		background: var(--pressed);
 	}
 
 	#close,

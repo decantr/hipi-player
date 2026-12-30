@@ -10,6 +10,7 @@ const tabs = [...document.querySelectorAll("[data-tab]")];
 
 let state = {};
 let library = { genres: [], artists: [], albums: [] };
+let upcoming = { songs: [] };
 let tab = "genres";
 let songs = [];
 let search_text = "";
@@ -47,6 +48,10 @@ async function poll() {
 			library = await ask("/api/library");
 			state = new_state;
 			showResults();
+		}
+		if (new_state.upcoming_version !== upcoming.version) {
+			upcoming = await ask("/api/upcoming");
+			find("upcoming-songs").replaceChildren(...upcoming.songs.map(buildUpcomingRow));
 		}
 		const has_new_selection = !isSame(state.selection, new_state.selection);
 		state = new_state;
@@ -105,6 +110,7 @@ function showPlaying() {
 	find("marks").hidden = !has_controls;
 	find("controls").hidden = !has_controls;
 	find("progress").hidden = !has_song;
+	find("upcoming").hidden = !has_controls || !upcoming.songs.length;
 	find("stop-airplay").hidden = !state.is_airplay;
 
 	find("source").hidden = !state.source;
@@ -165,6 +171,13 @@ function buildMusicRow(item) {
 
 function buildSongRow(song) {
 	return buildRow(song, () => send("play_file", { file: song.file }));
+}
+
+function buildUpcomingRow(song) {
+	return buildRow(song, () => {
+		send("play_song", { id: song.id });
+		find("playing").scrollTop = 0;
+	});
 }
 
 function buildMessage(text) {

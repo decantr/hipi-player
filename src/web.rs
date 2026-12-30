@@ -1,4 +1,4 @@
-use crate::worker::{Group, Playing, Request, Selection, SongSource, Update};
+use crate::worker::{Group, Playing, Request, Selection, SongSource, UpcomingSong, Update};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -45,6 +45,7 @@ type Reply = Response<Cursor<Vec<u8>>>;
 enum Command {
 	Play { selection: Selection },
 	PlayFile { file: String },
+	PlaySong { id: String },
 	ToggleFavourite { file: String },
 	TogglePlay,
 	Next,
@@ -63,10 +64,12 @@ struct State {
 	genres: Vec<Group>,
 	artists: Vec<Group>,
 	albums: Vec<Selection>,
+	upcoming: Vec<UpcomingSong>,
 	cover: Vec<u8>,
 	notice: String,
 	is_scanning: bool,
 	library_version: u64,
+	upcoming_version: u64,
 	cover_version: u64,
 }
 
@@ -80,6 +83,7 @@ impl SharedState {
 			.map_or(0, |time| time.as_millis() as u64);
 		SharedState(Mutex::new(State {
 			library_version: version,
+			upcoming_version: version,
 			cover_version: version,
 			..Default::default()
 		}))
@@ -102,7 +106,11 @@ impl SharedState {
 				state.cover = cover.clone();
 				state.cover_version += 1;
 			}
-			Update::Upcoming(_) | Update::Dacs { .. } | Update::Switching(_) | Update::Status(_) => {}
+			Update::Upcoming(songs) => {
+				state.upcoming = songs.clone();
+				state.upcoming_version += 1;
+			}
+			Update::Dacs { .. } | Update::Switching(_) | Update::Status(_) => {}
 		}
 		if matches!(update, Update::Genres(_) | Update::Artists(_) | Update::Albums(_)) {
 			state.library_version += 1;
@@ -114,6 +122,7 @@ impl SharedState {
 		let playing = &state.playing;
 		json!({
 			"library_version": state.library_version,
+			"upcoming_version": state.upcoming_version,
 			"cover_version": state.cover_version,
 			"has_cover": !state.cover.is_empty(),
 			"is_scanning": state.is_scanning,
@@ -135,6 +144,11 @@ impl SharedState {
 			"elapsed": playing.elapsed,
 			"duration": playing.duration,
 		})
+	}
+
+	fn describeUpcoming(&self) -> Value {
+		let state = self.lock();
+		json!({"version": state.upcoming_version, "songs": state.upcoming})
 	}
 
 	fn describeLibrary(&self) -> Value {
@@ -191,6 +205,7 @@ fn answer(request: &mut tiny_http::Request, state: &SharedState, requests: &Send
 	match (method, path.as_str()) {
 		(Method::Get, "/api/state") => replyJson(&state.describe()),
 		(Method::Get, "/api/library") => replyJson(&state.describeLibrary()),
+		(Method::Get, "/api/upcoming") => replyJson(&state.describeUpcoming()),
 		(Method::Get, "/api/cover") => replyCover(state.lock().cover.clone()),
 		(Method::Post, "/api/command") => match readBody(request) {
 			Ok(command) => runCommand(command, state, requests),
@@ -230,6 +245,7 @@ fn runCommand(command: Command, state: &SharedState, requests: &Sender<Request>)
 	let request = match command {
 		Command::Play { selection } => Request::Play(selection),
 		Command::PlayFile { file } => Request::PlayFile(file),
+		Command::PlaySong { id } => Request::PlaySong(id),
 		// The song may have changed since the page last looked
 		Command::ToggleFavourite { file } if file != state.lock().playing.file => return replyStatus(409),
 		Command::ToggleFavourite { .. } => Request::ToggleFavourite,
@@ -357,6 +373,25 @@ mod tests {
 		let play = json!({"command": "play", "selection": library["albums"][0]["selection"]});
 		assert_eq!(page.post("/api/command", &play.to_string()).0, 204);
 		assert!(matches!(page.received.recv().unwrap(), Request::Play(picked) if picked == selection));
+	}
+
+	#[test]
+	fn listsAndPlaysUpcomingSongs() {
+		let page = Page::new();
+		let read = |path| serde_json::from_str::<Value>(&page.get(path).1).unwrap();
+		let old_version = read("/api/state")["upcoming_version"].clone();
+		page.state.record(&Update::Upcoming(vec![UpcomingSong {
+			id: "7".into(),
+			title: "Urgent".into(),
+			artist: "Foreigner".into(),
+		}]));
+		let upcoming = read("/api/upcoming");
+		assert_ne!(upcoming["version"], old_version);
+		assert_eq!(upcoming["version"], read("/api/state")["upcoming_version"]);
+		assert_eq!(upcoming["songs"][0]["title"], "Urgent");
+		let play = json!({"command": "play_song", "id": upcoming["songs"][0]["id"]});
+		assert_eq!(page.post("/api/command", &play.to_string()).0, 204);
+		assert!(matches!(page.received.recv().unwrap(), Request::PlaySong(id) if id == "7"));
 	}
 
 	#[test]
