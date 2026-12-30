@@ -12,9 +12,7 @@ const SCREEN_SWITCHES = { status_bar: "Status bar", home_screen: "Home screen" }
 const find = (id) => document.getElementById(id);
 const tabs = [...document.querySelectorAll("[data-tab]")];
 
-let state = {};
-let library = { genres: [], artists: [], albums: [], playlists: [] };
-let upcoming = { songs: [] };
+let { state, library, upcoming } = JSON.parse(find("start").textContent);
 let tab = "genres";
 let open_name = null;
 let is_adding = false;
@@ -70,6 +68,10 @@ async function update(seen_version) {
 	if (has_new_selection) {
 		showResults();
 	}
+	showState();
+}
+
+function showState() {
 	showPlaylist();
 	showPlaying();
 	showSettings();
@@ -81,12 +83,18 @@ async function watch() {
 		return;
 	}
 	is_watching = true;
+	let failures = 0;
 	while (!document.hidden) {
 		try {
 			await update(state.version);
+			failures = 0;
 		} catch (error) {
 			console.warn(error);
-			showNotice("Can't reach hi-pi. Trying again…");
+			failures += 1;
+			// Safari fails the last request of a page that reloads, while that page is still on the screen
+			if (failures > 1) {
+				showNotice("Can't reach hi-pi. Trying again…");
+			}
 			await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY));
 		}
 	}
@@ -98,7 +106,7 @@ function isSame(first, second) {
 }
 
 function setIcon(element, name) {
-	element.style.setProperty("--icon", `url("/icons/${name}.svg")`);
+	element.style.setProperty("--icon", `var(--icon-${name})`);
 }
 
 function setText(id, text) {
@@ -926,4 +934,7 @@ document.addEventListener("visibilitychange", () => {
 });
 
 showResults();
+showUpcoming();
+showState();
+document.body.hidden = false;
 watch();

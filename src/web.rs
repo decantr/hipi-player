@@ -6,14 +6,16 @@ use crate::thumbnails::{Subject, Thumbnails};
 use crate::worker::{
 	Group, Playing, PlaylistChange, PlaylistGroup, QueueChange, Request, Selection, SongSource, UpcomingSong, Update,
 };
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Write};
 use std::net::SocketAddr;
 use std::sync::mpsc::{channel, Sender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Method, Response, Server};
@@ -25,38 +27,61 @@ const CHANGE_TIMEOUT: Duration = Duration::from_secs(5);
 const HTML: &str = "text/html; charset=utf-8";
 const CSS: &str = "text/css; charset=utf-8";
 const SCRIPT: &str = "text/javascript; charset=utf-8";
+const JSON: &str = "application/json";
 const SVG: &str = "image/svg+xml";
-const FILES: [(&str, &str, &str); 25] = [
-	("/", HTML, include_str!("../web/index.html")),
-	("/style.css", CSS, include_str!("../web/style.css")),
-	("/app.js", SCRIPT, include_str!("../web/app.js")),
-	("/icons/back.svg", SVG, include_str!("../ui/icons/back.svg")),
-	("/icons/check.svg", SVG, include_str!("../ui/icons/check.svg")),
-	("/icons/list.svg", SVG, include_str!("../ui/icons/list.svg")),
-	("/icons/cross.svg", SVG, include_str!("../ui/icons/cross.svg")),
-	("/icons/forward.svg", SVG, include_str!("../ui/icons/forward.svg")),
-	("/icons/handle.svg", SVG, include_str!("../ui/icons/handle.svg")),
-	("/icons/pencil.svg", SVG, include_str!("../ui/icons/pencil.svg")),
-	("/icons/shuffle.svg", SVG, include_str!("../ui/icons/shuffle.svg")),
-	("/icons/trash.svg", SVG, include_str!("../ui/icons/trash.svg")),
-	("/icons/heart.svg", SVG, include_str!("../ui/icons/heart.svg")),
-	(
-		"/icons/heart-outline.svg",
-		SVG,
-		include_str!("../ui/icons/heart-outline.svg"),
-	),
-	("/icons/nas.svg", SVG, include_str!("../ui/icons/nas.svg")),
-	("/icons/next.svg", SVG, include_str!("../ui/icons/next.svg")),
-	("/icons/note.svg", SVG, include_str!("../ui/icons/note.svg")),
-	("/icons/pause.svg", SVG, include_str!("../ui/icons/pause.svg")),
-	("/icons/play.svg", SVG, include_str!("../ui/icons/play.svg")),
-	("/icons/plus.svg", SVG, include_str!("../ui/icons/plus.svg")),
-	("/icons/previous.svg", SVG, include_str!("../ui/icons/previous.svg")),
-	("/icons/settings.svg", SVG, include_str!("../ui/icons/settings.svg")),
-	("/icons/spinner.svg", SVG, include_str!("../ui/icons/spinner.svg")),
-	("/icons/stop.svg", SVG, include_str!("../ui/icons/stop.svg")),
-	("/icons/usb.svg", SVG, include_str!("../ui/icons/usb.svg")),
-];
+const KEEP: &str = "max-age=31536000, immutable";
+const NOTE: &str = include_str!("../ui/icons/note.svg");
+const COMPRESS_FROM: usize = 1000;
+
+macro_rules! readIcons {
+	($($name:literal),* $(,)?) => {
+		[$(($name, include_str!(concat!("../ui/icons/", $name, ".svg")))),*]
+	};
+}
+
+const ICONS: [(&str, &str); 22] = readIcons!(
+	"back",
+	"check",
+	"cross",
+	"forward",
+	"handle",
+	"heart",
+	"heart-outline",
+	"list",
+	"nas",
+	"next",
+	"note",
+	"pause",
+	"pencil",
+	"play",
+	"plus",
+	"previous",
+	"settings",
+	"shuffle",
+	"spinner",
+	"stop",
+	"trash",
+	"usb",
+);
+
+// With the icons inside, none of them appears later than the page
+static STYLE: LazyLock<String> = LazyLock::new(|| {
+	let mut style = include_str!("../web/style.css").to_string();
+	style.push_str(":root {\n");
+	for (name, icon) in ICONS {
+		let icon = icon.trim().replace('%', "%25").replace('#', "%23").replace('"', "'");
+		style.push_str(&format!("\t--icon-{name}: url(\"data:image/svg+xml,{icon}\");\n"));
+	}
+	style + "}\n"
+});
+
+static SCRIPT_TEXT: &str = include_str!("../web/app.js");
+
+static PAGE: LazyLock<String> = LazyLock::new(|| {
+	include_str!("../web/index.html")
+		.replace("/style.css", &format!("/style.css?v={}", findVersion(&*STYLE)))
+		.replace("/app.js", &format!("/app.js?v={}", findVersion(SCRIPT_TEXT)))
+});
 
 type Reply = Response<Cursor<Vec<u8>>>;
 
@@ -115,6 +140,7 @@ struct State {
 pub struct SharedState {
 	state: Mutex<State>,
 	changed: Condvar,
+	library: Mutex<(u64, Arc<str>)>,
 }
 
 impl SharedState {
@@ -133,6 +159,7 @@ impl SharedState {
 		SharedState {
 			state: Mutex::new(state),
 			changed: Condvar::new(),
+			library: Mutex::new((0, "".into())),
 		}
 	}
 
@@ -249,6 +276,16 @@ impl SharedState {
 		]
 	}
 
+	// Describing thousands of albums takes the Pi longer than all other work for a page
+	fn readLibrary(&self) -> Arc<str> {
+		let mut library = self.library.lock().unwrap_or_else(PoisonError::into_inner);
+		let version = self.lock().library_version;
+		if library.0 != version {
+			*library = (version, formatJson(&self.describeLibrary()).into());
+		}
+		library.1.clone()
+	}
+
 	fn describeLibrary(&self) -> Value {
 		let state = self.lock();
 		let describeGroups = |groups: &[Group]| -> Vec<Value> {
@@ -298,11 +335,12 @@ fn describeItem(selection: &Selection, song_count: Option<u32>) -> Value {
 fn describePlaylist(playlist: &PlaylistGroup) -> Value {
 	let mut item = describeItem(&selectPlaylist(playlist), Some(playlist.song_count));
 	item["songs"] = json!(playlist.songs);
-	let mut version = DefaultHasher::new();
-	for song in &playlist.songs {
-		(&song.file, song.is_available).hash(&mut version);
-	}
-	item["icon"] = json!({ "playlist": playlist.name, "version": format!("{:x}", version.finish()) });
+	let songs: Vec<_> = playlist
+		.songs
+		.iter()
+		.map(|song| (&song.file, song.is_available))
+		.collect();
+	item["icon"] = json!({ "playlist": playlist.name, "version": findVersion(songs) });
 	item
 }
 
@@ -330,7 +368,11 @@ pub fn startServer(
 			// A phone that leaves the network in the middle of a cover must not hold up the others
 			thread::spawn(move || {
 				let reply = answer(&mut request, &state, &thumbnails, &requests);
-				let _ = request.respond(reply);
+				let accepts_gzip = request
+					.headers()
+					.iter()
+					.any(|header| header.field.equiv("Accept-Encoding") && header.value.as_str().contains("gzip"));
+				let _ = request.respond(if accepts_gzip { compress(reply) } else { reply });
 			});
 		}
 	});
@@ -354,7 +396,7 @@ fn answer(
 			}
 			replyJson(&state.describe())
 		}
-		(Method::Get, "/api/library") => replyJson(&state.describeLibrary()),
+		(Method::Get, "/api/library") => reply(state.readLibrary().as_bytes().to_vec(), JSON, "no-store"),
 		(Method::Get, "/api/upcoming") => replyJson(&state.describeUpcoming()),
 		(Method::Get, "/api/thumbnail") => match readSubject(query) {
 			Some(subject) => replyCover(thumbnails.find(&subject).unwrap_or_default()),
@@ -379,12 +421,56 @@ fn answer(
 			Ok(search) => findMusic(&search.text, state, requests),
 			Err(status) => replyStatus(status),
 		},
-		(Method::Get, path) => match FILES.iter().find(|(name, ..)| *name == path) {
-			Some((_, kind, text)) => reply(text.as_bytes().to_vec(), kind, "no-cache"),
-			None => replyStatus(404),
-		},
+		(Method::Get, "/") => reply(buildPage(state).into_bytes(), HTML, "no-store"),
+		// Their addresses change with their content
+		(Method::Get, "/style.css") => reply(STYLE.clone().into_bytes(), CSS, KEEP),
+		(Method::Get, "/app.js") => reply(SCRIPT_TEXT.into(), SCRIPT, KEEP),
+		(Method::Get, "/icons/note.svg") => reply(NOTE.into(), SVG, KEEP),
+		(Method::Get, _) => replyStatus(404),
 		_ => replyStatus(405),
 	}
+}
+
+// The first thing on the screen is then the finished page, not an empty one that fills up
+fn buildPage(state: &SharedState) -> String {
+	let (now, upcoming) = (formatJson(&state.describe()), formatJson(&state.describeUpcoming()));
+	let library = state.readLibrary();
+	PAGE.replace(
+		"{{start}}",
+		&format!(r#"{{"state":{now},"library":{library},"upcoming":{upcoming}}}"#),
+	)
+}
+
+// A song title must not be able to end the script element that holds it
+fn formatJson(value: &Value) -> String {
+	value.to_string().replace('<', "\\u003c")
+}
+
+fn findVersion(content: impl Hash) -> String {
+	let mut hasher = DefaultHasher::new();
+	content.hash(&mut hasher);
+	format!("{:x}", hasher.finish())
+}
+
+fn compress(reply: Reply) -> Reply {
+	let is_image = reply
+		.headers()
+		.iter()
+		.any(|header| header.value.as_str().starts_with("image/"));
+	if is_image || reply.data_length().is_none_or(|length| length < COMPRESS_FROM) {
+		return reply;
+	}
+	let (status, headers) = (reply.status_code(), reply.headers().to_vec());
+	let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+	let written = encoder.write_all(reply.into_reader().get_ref());
+	let data = written.and_then(|_| encoder.finish()).expect("writing to memory works");
+	headers
+		.into_iter()
+		.chain([Header::from_bytes("Content-Encoding", "gzip").expect("the header is plain text")])
+		.fold(
+			Response::from_data(data).with_status_code(status),
+			Response::with_header,
+		)
 }
 
 fn readBody<T: DeserializeOwned>(request: &mut tiny_http::Request) -> Result<T, u16> {
@@ -487,7 +573,7 @@ fn replyCover(cover: Vec<u8>) -> Reply {
 }
 
 fn replyJson(value: &Value) -> Reply {
-	reply(value.to_string().into_bytes(), "application/json", "no-store")
+	reply(formatJson(value).into_bytes(), JSON, "no-store")
 }
 
 fn replyStatus(status: u16) -> Reply {
@@ -499,7 +585,10 @@ fn reply(data: Vec<u8>, kind: &str, cache: &str) -> Reply {
 		("Content-Type", kind),
 		("Cache-Control", cache),
 		("X-Content-Type-Options", "nosniff"),
-		("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'"),
+		(
+			"Content-Security-Policy",
+			"default-src 'self'; img-src 'self' data:; frame-ancestors 'none'",
+		),
 	];
 	headers
 		.iter()
@@ -561,6 +650,27 @@ mod tests {
 	}
 
 	#[test]
+	fn compressesOnlyLongText() {
+		let isCompressed = |reply: &Reply| {
+			reply
+				.headers()
+				.iter()
+				.any(|header| header.field.equiv("Content-Encoding"))
+		};
+		let text = "music ".repeat(1000);
+		let long = compress(reply(text.clone().into(), CSS, KEEP).with_status_code(409));
+		assert!(isCompressed(&long) && long.status_code() == 409);
+		assert!(long.headers().iter().any(|header| header.value.as_str() == KEEP));
+		let mut plain = String::new();
+		flate2::read::GzDecoder::new(long.into_reader())
+			.read_to_string(&mut plain)
+			.unwrap();
+		assert_eq!(plain, text);
+		assert!(!isCompressed(&compress(reply("short".into(), CSS, KEEP))));
+		assert!(!isCompressed(&compress(reply(text.into(), "image/jpeg", KEEP))));
+	}
+
+	#[test]
 	fn asksForANewIconWhenAPlaylistChanges() {
 		let findIcon = |files: &[&str]| {
 			let song = |file: &&str| crate::worker::ListedSong {
@@ -586,8 +696,12 @@ mod tests {
 	#[test]
 	fn servesThePageAndItsState() {
 		let page = Page::new();
-		for (path, ..) in FILES {
-			assert_eq!(page.get(path).0, 200, "{path}");
+		let (_, html) = page.get("/");
+		for start in ["href=\"/icons/note.svg", "href=\"/style.css?v=", "src=\"/app.js?v="] {
+			let (_, rest) = html.split_once(start).expect(start);
+			let (kind, path) = start.split_once('"').unwrap();
+			let address = format!("{path}{}", rest.split('"').next().unwrap());
+			assert_eq!(page.get(&address).0, 200, "{kind} {address}");
 		}
 		assert_eq!(page.get("/../Cargo.toml").0, 404);
 		assert_eq!(page.get("/api/cover").0, 404);
@@ -626,6 +740,21 @@ mod tests {
 		assert_eq!(state["collection"], "4");
 		let library: Value = serde_json::from_str(&page.get("/api/library").1).unwrap();
 		assert_eq!(library["version"], state["library_version"]);
+		let (_, html) = page.get("/");
+		assert!(
+			!html.contains("Say \\\"Hi\\\" <b>"),
+			"a title must not become part of the page"
+		);
+		let start = html
+			.split_once("id=\"start\">")
+			.unwrap()
+			.1
+			.split_once("</script>")
+			.unwrap()
+			.0;
+		let start: Value = serde_json::from_str(start).unwrap();
+		assert_eq!((&start["state"], &start["library"]), (&state, &library));
+		assert_eq!(start["upcoming"]["version"], state["upcoming_version"]);
 		assert_eq!(library["albums"][0]["artist"], "Foreigner");
 
 		let play = json!({"command": "play", "selection": library["albums"][0]["selection"]});
