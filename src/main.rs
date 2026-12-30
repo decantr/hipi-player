@@ -138,13 +138,18 @@ fn connectScreen(app: &App, config: &config::Config) {
 		setBacklight(Path::new(BACKLIGHTS), is_on);
 	});
 
-	let data_dir = config.data_dir.clone();
-	app.set_shows_status_bar(readSetting(&data_dir, "status-bar").as_deref() != Some("off"));
-	app.on_status_bar_changed(move |is_shown| {
-		if let Err(error) = saveSetting(&data_dir, "status-bar", if is_shown { "on" } else { "off" }) {
-			eprintln!("!! could not save the status bar setting: {error}");
+	app.set_shows_status_bar(readSetting(&config.data_dir, "status-bar").as_deref() != Some("off"));
+	app.set_uses_home(readSetting(&config.data_dir, "home-screen").as_deref() == Some("on"));
+	let saveSwitch = |name: &'static str| {
+		let data_dir = config.data_dir.clone();
+		move |is_on| {
+			if let Err(error) = saveSetting(&data_dir, name, if is_on { "on" } else { "off" }) {
+				eprintln!("!! could not save the {name} setting: {error}");
+			}
 		}
-	});
+	};
+	app.on_status_bar_changed(saveSwitch("status-bar"));
+	app.on_home_changed(saveSwitch("home-screen"));
 }
 
 fn showUpdate(app: &App, update: Update, cover: Option<cover::Pixels>) {
@@ -469,6 +474,69 @@ mod tests {
 		assert!(app.get_page() == Page::Music);
 		screen.tap(500.0, 130.0);
 		assert_eq!(*picked.borrow(), ["Party"]);
+	}
+
+	#[test]
+	fn opensListsFromTheHomeScreen() {
+		let screen = Screen::new();
+		let app = &screen.app;
+		let picked = Rc::new(std::cell::RefCell::new(Vec::new()));
+		let seen = picked.clone();
+		app.on_play_music(move |item| seen.borrow_mut().push(item.kind));
+		let changes = Rc::new(std::cell::RefCell::new(Vec::new()));
+		let seen_changes = changes.clone();
+		app.on_home_changed(move |is_on| seen_changes.borrow_mut().push(is_on));
+		app.set_all_music_count(5);
+
+		app.set_page(Page::Settings);
+		screen.tap(300.0, 345.0);
+		assert_eq!(*changes.borrow(), [true]);
+		app.set_page(Page::Music);
+		for (x, y, tab) in [
+			(88.0, 270.0, MusicTab::Playlists),
+			(242.0, 270.0, MusicTab::Genres),
+			(397.0, 270.0, MusicTab::Artists),
+			(552.0, 270.0, MusicTab::Albums),
+		] {
+			screen.tap(x, y);
+			assert!(app.get_tab() == tab && !app.get_is_at_home());
+			screen.tap(60.0, 56.0);
+			assert!(app.get_is_at_home());
+		}
+		screen.tap(320.0, 100.0);
+		assert!(picked.borrow().is_empty(), "there are no favourites to play");
+		app.set_favourites_count(2);
+		screen.tap(320.0, 100.0);
+		app.set_page(Page::Music);
+		screen.tap(114.0, 100.0);
+		assert!(*picked.borrow() == [MusicKind::Favourites, MusicKind::All]);
+		app.set_page(Page::Music);
+		screen.tap(526.0, 100.0);
+		assert!(app.get_page() == Page::Settings);
+	}
+
+	#[test]
+	fn remembersTheScreenSwitches() {
+		let screen = Screen::new();
+		let app = &screen.app;
+		let folder = std::env::temp_dir().join(format!("hi-pi-switches-{}", std::process::id()));
+		std::fs::create_dir_all(&folder).unwrap();
+		let config = config::Config {
+			rotation: 0,
+			sleep_minutes: 0,
+			data_dir: folder.clone(),
+			airplay_name: String::new(),
+			web_port: None,
+			dacs: Vec::new(),
+			sources: Vec::new(),
+		};
+		connectScreen(app, &config);
+		assert!(!app.get_uses_home() && app.get_shows_status_bar());
+		app.invoke_home_changed(true);
+		app.invoke_status_bar_changed(false);
+		connectScreen(app, &config);
+		assert!(app.get_uses_home() && !app.get_shows_status_bar());
+		std::fs::remove_dir_all(&folder).unwrap();
 	}
 
 	#[test]

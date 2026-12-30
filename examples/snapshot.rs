@@ -5,11 +5,13 @@ use std::time::Duration;
 
 slint::include_modules!();
 
-const PAGES: [(Page, MusicTab, &str); 10] = [
+const PAGES: [(Page, MusicTab, &str); 12] = [
 	(Page::Music, MusicTab::Genres, "genres"),
 	(Page::Music, MusicTab::Artists, "artists"),
 	(Page::Music, MusicTab::Albums, "albums"),
 	(Page::Music, MusicTab::Playlists, "playlists"),
+	(Page::Music, MusicTab::Genres, "home"),
+	(Page::Music, MusicTab::Albums, "home-albums"),
 	(Page::Playing, MusicTab::Genres, "playing"),
 	(Page::Playing, MusicTab::Genres, "airplay"),
 	(Page::Upcoming, MusicTab::Genres, "upcoming"),
@@ -150,6 +152,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 					}
 				}))));
 				app.set_has_tailscale(*name != "settings");
+				app.set_uses_home(name.starts_with("home"));
+				app.set_is_at_home(*name == "home");
 				app.set_page(*page);
 				app.set_tab(*tab);
 				if matches!(*name, "scanning" | "empty") {

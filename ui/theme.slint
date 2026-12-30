@@ -271,6 +271,66 @@ export component Shortcut {
 	}
 }
 
+export component HomeTile {
+	in property <string> text;
+	in property <string> detail;
+	in property <image> icon;
+	in property <bool> is-shortcut;
+	in property <bool> is-active;
+	in property <bool> enabled: true;
+	callback clicked;
+
+	opacity: root.enabled ? 1 : 0.35;
+	animate opacity { duration: 200ms; }
+
+	min-height: 0px;
+	preferred-height: 0px;
+	vertical-stretch: 1;
+
+	Rectangle {
+		border-radius: 14px;
+		background: root.is-shortcut ? (touch.pressed ? Theme.accent.darker(20%) : Theme.accent) : touch.pressed ? Theme.pressed : Theme.surface;
+		border-width: root.is-active ? 3px : 0px;
+		border-color: Theme.text;
+	}
+
+	VerticalLayout {
+		alignment: center;
+		spacing: 4px;
+
+		HorizontalLayout {
+			alignment: center;
+
+			Image {
+				width: 34px;
+				height: 34px;
+				source: root.icon;
+				colorize: root.is-shortcut ? Theme.background : Theme.accent;
+			}
+		}
+
+		Text {
+			text: root.text;
+			color: root.is-shortcut ? Theme.background : Theme.text;
+			font-size: 20px;
+			font-weight: 700;
+			horizontal-alignment: center;
+		}
+
+		if root.detail != "": Text {
+			text: root.detail;
+			color: root.is-shortcut ? Theme.background : Theme.muted;
+			font-size: 14px;
+			horizontal-alignment: center;
+		}
+	}
+
+	touch := TouchArea {
+		enabled: root.enabled;
+		clicked => { root.clicked(); }
+	}
+}
+
 export component Header {
 	in property <string> title;
 	in property <string> back-text;

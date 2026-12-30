@@ -1,4 +1,4 @@
-import { Theme, Spinner, IconButton, TextButton, SideTab, Shortcut, Tile, Header } from "theme.slint";
+import { Theme, Spinner, IconButton, TextButton, SideTab, Shortcut, HomeTile, Tile, Header } from "theme.slint";
 
 export enum MusicKind { all, favourites, unsorted, genre, artist, album, playlist }
 export enum MusicTab { genres, artists, albums, playlists }
@@ -305,13 +305,20 @@ component MusicPage {
 	in property <string> song-artist;
 	in property <bool> is-switching;
 	in property <bool> is-scanning;
+	in property <bool> uses-home;
+	in-out property <bool> is-at-home;
 	in-out property <MusicTab> tab;
 	callback play-music(MusicItem);
 	callback open-playing;
 	callback open-settings;
 
+	function openTab(tab: MusicTab) {
+		root.tab = tab;
+		root.is-at-home = false;
+	}
+
 	HorizontalLayout {
-		Rectangle {
+		if !root.uses-home: Rectangle {
 			width: 146px;
 			background: Theme.sidebar;
 
@@ -357,7 +364,7 @@ component MusicPage {
 		VerticalLayout {
 			horizontal-stretch: 1;
 
-			HorizontalLayout {
+			if !root.uses-home: HorizontalLayout {
 				padding: 10px;
 				padding-left: 16px;
 				padding-right: 16px;
@@ -382,7 +389,90 @@ component MusicPage {
 				}
 			}
 
-			TabList {
+			if root.uses-home && root.is-at-home: VerticalLayout {
+				vertical-stretch: 1;
+				padding: 12px;
+				padding-left: 16px;
+				padding-right: 16px;
+				spacing: 10px;
+
+				HorizontalLayout {
+					spacing: 10px;
+
+					HomeTile {
+						width: (root.width - 52px) / 3;
+						text: "All Music";
+						icon: @image-url("icons/library.svg");
+						detail: root.all-music-count > 0 ? root.all-music-count + " songs" : root.is-scanning ? "Scanning" : "No music found";
+						is-shortcut: true;
+						is-active: root.has-song && root.current.title != "" && root.current.kind == MusicKind.all;
+						enabled: root.all-music-count > 0 && !root.is-switching;
+						clicked => { root.play-music({ kind: MusicKind.all }); }
+					}
+
+					HomeTile {
+						width: (root.width - 52px) / 3;
+						text: "Favourites";
+						icon: @image-url("icons/heart.svg");
+						detail: root.favourites-count == 1 ? "1 song" : root.favourites-count + " songs";
+						is-shortcut: true;
+						is-active: root.has-song && root.current.title != "" && root.current.kind == MusicKind.favourites;
+						enabled: root.favourites-count > 0 && !root.is-switching;
+						clicked => { root.play-music({ kind: MusicKind.favourites }); }
+					}
+
+					HomeTile {
+						width: (root.width - 52px) / 3;
+						text: "Settings";
+						icon: @image-url("icons/settings.svg");
+						clicked => { root.open-settings(); }
+					}
+				}
+
+				HorizontalLayout {
+					spacing: 10px;
+
+					HomeTile {
+						width: (root.width - 62px) / 4;
+						text: "Playlists";
+						icon: @image-url("icons/list.svg");
+						detail: root.playlists.length;
+						clicked => { root.openTab(MusicTab.playlists); }
+					}
+
+					HomeTile {
+						width: (root.width - 62px) / 4;
+						text: "Genres";
+						icon: @image-url("icons/note.svg");
+						detail: root.genres.length;
+						clicked => { root.openTab(MusicTab.genres); }
+					}
+
+					HomeTile {
+						width: (root.width - 62px) / 4;
+						text: "Artists";
+						icon: @image-url("icons/person.svg");
+						detail: root.artists.length;
+						clicked => { root.openTab(MusicTab.artists); }
+					}
+
+					HomeTile {
+						width: (root.width - 62px) / 4;
+						text: "Albums";
+						icon: @image-url("icons/disc.svg");
+						detail: root.albums.length;
+						clicked => { root.openTab(MusicTab.albums); }
+					}
+				}
+			}
+
+			if root.uses-home && !root.is-at-home: Header {
+				title: root.tab == MusicTab.genres ? "Genres" : root.tab == MusicTab.artists ? "Artists" : root.tab == MusicTab.albums ? "Albums" : "Playlists";
+				back-text: "Home";
+				back => { root.is-at-home = true; }
+			}
+
+			if !root.uses-home || !root.is-at-home: TabList {
 				tab: root.tab;
 				genres: root.genres;
 				artists: root.artists;
@@ -692,8 +782,10 @@ component SettingsPage {
 	in property <int> song-count;
 	callback back;
 	callback pick-dac(string);
+	in property <bool> uses-home;
 	callback rescan;
 	callback toggle-status-bar;
+	callback toggle-home;
 
 	VerticalLayout {
 		Header {
@@ -755,6 +847,12 @@ component SettingsPage {
 					detail: root.shows-status-bar ? "On" : "Off";
 					clicked => { root.toggle-status-bar(); }
 				}
+
+				Tile {
+					title: "Home screen";
+					detail: root.uses-home ? "On" : "Off";
+					clicked => { root.toggle-home(); }
+				}
 			}
 		}
 	}
@@ -798,6 +896,8 @@ export component App inherits Window {
 	in property <bool> has-airplay;
 	in property <bool> has-tailscale;
 	in-out property <bool> shows-status-bar: true;
+	in-out property <bool> uses-home;
+	in-out property <bool> is-at-home: true;
 	in property <duration> sleep-after;
 	out property <bool> is-asleep;
 	property <bool> is-screen-off;
@@ -813,6 +913,7 @@ export component App inherits Window {
 	callback stop-airplay;
 	callback set-screen-power(bool);
 	callback status-bar-changed(bool);
+	callback home-changed(bool);
 
 	idle-timer := Timer {
 		interval: root.sleep-after;
@@ -947,6 +1048,8 @@ export component App inherits Window {
 					favourites-count: root.favourites-count;
 					current: root.current-music;
 					tab <=> root.tab;
+					uses-home: root.uses-home;
+					is-at-home <=> root.is-at-home;
 					has-song: root.has-song;
 					is-playing: root.is-playing;
 					song-title: root.song-title;
@@ -1012,6 +1115,12 @@ export component App inherits Window {
 					toggle-status-bar => {
 						root.shows-status-bar = !root.shows-status-bar;
 						root.status-bar-changed(root.shows-status-bar);
+					}
+					uses-home: root.uses-home;
+					toggle-home => {
+						root.uses-home = !root.uses-home;
+						root.is-at-home = true;
+						root.home-changed(root.uses-home);
 					}
 				}
 			}
