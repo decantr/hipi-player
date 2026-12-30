@@ -1,4 +1,6 @@
-use crate::worker::{Group, Playing, Request, Selection, SongSource, UpcomingSong, Update};
+use crate::worker::{
+	Group, Playing, PlaylistChange, PlaylistGroup, Request, Selection, SongSource, UpcomingSong, Update,
+};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -11,16 +13,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Method, Response, Server};
 
 const BODY_LIMIT: u64 = 64 * 1024;
-const SEARCH_TIMEOUT: Duration = Duration::from_secs(5);
+const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 const HTML: &str = "text/html; charset=utf-8";
 const CSS: &str = "text/css; charset=utf-8";
 const SCRIPT: &str = "text/javascript; charset=utf-8";
 const SVG: &str = "image/svg+xml";
-const FILES: [(&str, &str, &str); 15] = [
+const FILES: [(&str, &str, &str); 18] = [
 	("/", HTML, include_str!("../web/index.html")),
 	("/style.css", CSS, include_str!("../web/style.css")),
 	("/app.js", SCRIPT, include_str!("../web/app.js")),
 	("/icons/back.svg", SVG, include_str!("../ui/icons/back.svg")),
+	("/icons/check.svg", SVG, include_str!("../ui/icons/check.svg")),
+	("/icons/list.svg", SVG, include_str!("../ui/icons/list.svg")),
 	("/icons/heart.svg", SVG, include_str!("../ui/icons/heart.svg")),
 	(
 		"/icons/heart-outline.svg",
@@ -32,6 +36,7 @@ const FILES: [(&str, &str, &str); 15] = [
 	("/icons/note.svg", SVG, include_str!("../ui/icons/note.svg")),
 	("/icons/pause.svg", SVG, include_str!("../ui/icons/pause.svg")),
 	("/icons/play.svg", SVG, include_str!("../ui/icons/play.svg")),
+	("/icons/plus.svg", SVG, include_str!("../ui/icons/plus.svg")),
 	("/icons/previous.svg", SVG, include_str!("../ui/icons/previous.svg")),
 	("/icons/spinner.svg", SVG, include_str!("../ui/icons/spinner.svg")),
 	("/icons/stop.svg", SVG, include_str!("../ui/icons/stop.svg")),
@@ -58,12 +63,20 @@ struct Search {
 	text: String,
 }
 
+#[derive(Deserialize)]
+struct SongChange {
+	name: String,
+	file: String,
+	change: PlaylistChange,
+}
+
 #[derive(Default)]
 struct State {
 	playing: Playing,
 	genres: Vec<Group>,
 	artists: Vec<Group>,
 	albums: Vec<Selection>,
+	playlists: Vec<PlaylistGroup>,
 	upcoming: Vec<UpcomingSong>,
 	cover: Vec<u8>,
 	notice: String,
@@ -99,6 +112,7 @@ impl SharedState {
 			Update::Genres(genres) => state.genres = genres.clone(),
 			Update::Artists(artists) => state.artists = artists.clone(),
 			Update::Albums(albums) => state.albums = albums.clone(),
+			Update::Playlists(playlists) => state.playlists = playlists.clone(),
 			Update::Playing(playing) => state.playing = playing.clone(),
 			Update::Notice(notice) => state.notice = notice.clone(),
 			Update::Scanning(is_scanning) => state.is_scanning = *is_scanning,
@@ -112,7 +126,10 @@ impl SharedState {
 			}
 			Update::Dacs { .. } | Update::Switching(_) | Update::Status(_) => {}
 		}
-		if matches!(update, Update::Genres(_) | Update::Artists(_) | Update::Albums(_)) {
+		if matches!(
+			update,
+			Update::Genres(_) | Update::Artists(_) | Update::Albums(_) | Update::Playlists(_)
+		) {
 			state.library_version += 1;
 		}
 	}
@@ -164,6 +181,7 @@ impl SharedState {
 			"version": state.library_version,
 			"genres": describeGroups(&state.genres),
 			"artists": describeGroups(&state.artists),
+			"playlists": state.playlists.iter().map(describePlaylist).collect::<Vec<_>>(),
 			"albums": albums.collect::<Vec<_>>(),
 		})
 	}
@@ -180,6 +198,13 @@ fn describeItem(selection: &Selection, song_count: Option<u32>) -> Value {
 		"song_count": song_count,
 		"selection": selection,
 	})
+}
+
+fn describePlaylist(playlist: &PlaylistGroup) -> Value {
+	let selection = Selection::Playlist(playlist.name.clone());
+	let mut item = describeItem(&selection, Some(playlist.song_count));
+	item["files"] = json!(playlist.files);
+	item
 }
 
 pub fn startServer(address: SocketAddr, state: Arc<SharedState>, requests: Sender<Request>) -> Result<u16, String> {
@@ -209,6 +234,10 @@ fn answer(request: &mut tiny_http::Request, state: &SharedState, requests: &Send
 		(Method::Get, "/api/cover") => replyCover(state.lock().cover.clone()),
 		(Method::Post, "/api/command") => match readBody(request) {
 			Ok(command) => runCommand(command, state, requests),
+			Err(status) => replyStatus(status),
+		},
+		(Method::Post, "/api/playlist") => match readBody(request) {
+			Ok(change) => changePlaylist(change, requests),
 			Err(status) => replyStatus(status),
 		},
 		(Method::Post, "/api/search") => match readBody::<Search>(request) {
@@ -260,8 +289,23 @@ fn runCommand(command: Command, state: &SharedState, requests: &Sender<Request>)
 fn findSongs(text: String, requests: &Sender<Request>) -> Reply {
 	let (reply, songs) = channel();
 	let _ = requests.send(Request::Search { text, reply });
-	match songs.recv_timeout(SEARCH_TIMEOUT) {
+	match songs.recv_timeout(REPLY_TIMEOUT) {
 		Ok(songs) => replyJson(&json!(songs)),
+		Err(_) => replyStatus(503),
+	}
+}
+
+fn changePlaylist(change: SongChange, requests: &Sender<Request>) -> Reply {
+	let (reply_to, result) = channel();
+	let _ = requests.send(Request::ChangePlaylist {
+		name: change.name,
+		file: change.file,
+		change: change.change,
+		reply: reply_to,
+	});
+	match result.recv_timeout(REPLY_TIMEOUT) {
+		Ok(Ok(())) => replyStatus(204),
+		Ok(Err(problem)) => reply(problem.into_bytes(), "text/plain; charset=utf-8", "no-store").with_status_code(409),
 		Err(_) => replyStatus(503),
 	}
 }

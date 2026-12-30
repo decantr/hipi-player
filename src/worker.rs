@@ -2,6 +2,7 @@ use crate::airplay::AirPlay;
 use crate::config::{Config, Dac, Source};
 use crate::dac::{chooseCard, listCards, setLevel, Card, Fader, DEFAULT_LEVEL};
 use crate::mpd::{getField, musicDir, quote, stateFile, Error, Fields, Output, Server};
+use crate::playlists::{cleanName, loadPlaylists, savePlaylist, sortPlaylists, Playlist, SavedSong, FAVOURITES};
 use crate::settings::{readSetting, saveSetting};
 use crate::sources::{linkSources, listAvailable};
 use crate::tailscale;
@@ -27,7 +28,6 @@ const NETWORK_SCAN_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const MAX_RESUME_TRIES: u32 = 10;
 const UPCOMING_LIMIT: usize = 50;
 const SEARCH_LIMIT: usize = 50;
-const FAVOURITES: &str = "Favourites.m3u";
 const AIRPLAY_RETRY: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -39,19 +39,27 @@ pub enum Selection {
 	Genre(String),
 	Artist(String),
 	Album { title: String, artist: String },
+	Playlist(String),
 }
 
 impl Selection {
 	pub fn title(&self) -> &str {
 		match self {
 			Selection::All => "All Music",
-			Selection::Favourites => "Favourites",
+			Selection::Favourites => FAVOURITES,
 			Selection::Unsorted => "Unsorted",
 			Selection::Artist(name) if name.is_empty() => "Unknown Artist",
-			Selection::Genre(name) | Selection::Artist(name) => name,
+			Selection::Genre(name) | Selection::Artist(name) | Selection::Playlist(name) => name,
 			Selection::Album { title, .. } => title,
 		}
 	}
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlaylistGroup {
+	pub name: String,
+	pub song_count: u32,
+	pub files: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -114,6 +122,14 @@ pub struct SourceStatus {
 	pub is_available: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaylistChange {
+	Create,
+	Add,
+	Remove,
+}
+
 pub enum Request {
 	Play(Selection),
 	PlaySong(String),
@@ -121,6 +137,12 @@ pub enum Request {
 	Search {
 		text: String,
 		reply: Sender<Vec<FoundSong>>,
+	},
+	ChangePlaylist {
+		name: String,
+		file: String,
+		change: PlaylistChange,
+		reply: Sender<Result<(), String>>,
 	},
 	TogglePlay,
 	ToggleFavourite,
@@ -137,6 +159,7 @@ pub enum Update {
 	Genres(Vec<Group>),
 	Artists(Vec<Group>),
 	Albums(Vec<Selection>),
+	Playlists(Vec<PlaylistGroup>),
 	Playing(Playing),
 	Upcoming(Vec<UpcomingSong>),
 	Cover(Vec<u8>),
@@ -174,7 +197,7 @@ pub struct Worker<P: Fn(Update)> {
 	is_updating: bool,
 	last_scan: Instant,
 	library: Option<Library>,
-	favourites: Vec<String>,
+	playlists: Vec<Playlist>,
 	needs_cover: bool,
 	queue_position: Option<(usize, usize)>,
 	skip_to: Option<usize>,
@@ -193,7 +216,7 @@ pub struct Worker<P: Fn(Update)> {
 impl<P: Fn(Update)> Worker<P> {
 	pub fn new(config: Config, asound: PathBuf, port: u16, outputFor: fn(&Card) -> Output, publish: P) -> Self {
 		let picked = readSetting(&config.data_dir, "dac");
-		let favourites = readPlaylist(&readSetting(&playlistDir(&config.data_dir), FAVOURITES).unwrap_or_default());
+		let playlists = loadPlaylists(&playlistDir(&config.data_dir));
 		// systemd gives a folder in memory, so playing music never writes to the SD card
 		let run_dir = std::env::var_os("RUNTIME_DIRECTORY").map_or(config.data_dir.clone(), PathBuf::from);
 		Worker {
@@ -216,7 +239,7 @@ impl<P: Fn(Update)> Worker<P> {
 			is_updating: false,
 			last_scan: Instant::now(),
 			library: None,
-			favourites,
+			playlists,
 			needs_cover: false,
 			queue_position: None,
 			skip_to: None,
@@ -687,7 +710,9 @@ impl<P: Fn(Update)> Worker<P> {
 				duration: session.duration as u32,
 			},
 			None => Playing {
-				is_favourite: self.favourites.contains(&self.playing.file),
+				is_favourite: self
+					.findPlaylist(FAVOURITES)
+					.is_some_and(|playlist| playlist.has(&self.playing.file)),
 				source: self.findSource(&self.playing.file),
 				..self.playing.clone()
 			},
@@ -721,7 +746,7 @@ impl<P: Fn(Update)> Worker<P> {
 			self.stopAirPlay();
 		}
 		match request {
-			Request::Next | Request::Previous | Request::Search { .. } => {}
+			Request::Next | Request::Previous | Request::Search { .. } | Request::ChangePlaylist { .. } => {}
 			Request::Play(_) | Request::PlaySong(_) | Request::PlayFile(_) => self.skip_to = None,
 			_ => self.finishSkip()?,
 		}
@@ -759,6 +784,14 @@ impl<P: Fn(Update)> Worker<P> {
 			}
 			Request::Rescan => self.startUpdate()?,
 			Request::ToggleFavourite => self.toggleFavourite()?,
+			Request::ChangePlaylist {
+				name,
+				file,
+				change,
+				reply,
+			} => {
+				let _ = reply.send(self.changePlaylist(&name, &file, change));
+			}
 			Request::PlaySong(_)
 			| Request::TogglePlay
 			| Request::Next
@@ -770,39 +803,125 @@ impl<P: Fn(Update)> Worker<P> {
 	}
 
 	fn toggleFavourite(&mut self) -> Result<(), Error> {
-		let file = &self.playing.file;
+		let file = self.playing.file.clone();
 		if self.shown.is_airplay || file.is_empty() {
 			return Ok(());
 		}
-		let mut favourites = self.favourites.clone();
-		match favourites.iter().position(|favourite| favourite == file) {
-			Some(index) => {
-				favourites.remove(index);
-			}
-			None => favourites.push(file.clone()),
+		let mut favourites = self.openPlaylist(FAVOURITES);
+		if favourites.has(&file) {
+			favourites.songs.retain(|song| song.file != file);
+		} else {
+			favourites.songs.extend(self.findSong(&file)?);
 		}
-		let folder = playlistDir(&self.config.data_dir);
-		fs::create_dir_all(&folder)?;
-		saveSetting(&folder, FAVOURITES, &favourites.join("\n"))?;
-		self.favourites = favourites;
-		self.publishGenres();
+		self.keepPlaylist(favourites)
+	}
+
+	fn changePlaylist(&mut self, name: &str, file: &str, change: PlaylistChange) -> Result<(), String> {
+		let name = cleanName(name).ok_or("Type a name for the playlist")?;
+		if change == PlaylistChange::Create {
+			let isTaken = |other: &str| other.to_lowercase() == name.to_lowercase();
+			let names = self.playlists.iter().map(|playlist| playlist.name.as_str());
+			if let Some(taken) = names.chain([FAVOURITES]).find(|other| isTaken(other)) {
+				return Err(format!("There is already a playlist called {taken}"));
+			}
+		}
+		let mut playlist = self.openPlaylist(&name);
+		match (change, playlist.has(file)) {
+			(PlaylistChange::Remove, true) => playlist.songs.retain(|song| song.file != file),
+			(PlaylistChange::Remove, false) => return Err(format!("This song is not in {name}")),
+			(_, true) => return Err(format!("This song is already in {name}")),
+			(_, false) => {
+				let song = self.findSong(file).map_err(|error| error.to_string())?;
+				playlist.songs.push(song.ok_or("This song is not there any more")?);
+			}
+		}
+		self.keepPlaylist(playlist).map_err(|error| error.to_string())
+	}
+
+	fn findPlaylist(&self, name: &str) -> Option<&Playlist> {
+		self.playlists.iter().find(|playlist| playlist.name == name)
+	}
+
+	fn openPlaylist(&self, name: &str) -> Playlist {
+		self.findPlaylist(name).cloned().unwrap_or_else(|| Playlist::new(name))
+	}
+
+	fn storePlaylist(&mut self, playlist: Playlist) -> Result<(), Error> {
+		savePlaylist(&playlistDir(&self.config.data_dir), &playlist)
+			.map_err(|error| Error::Rejected(format!("could not save the playlist: {error}")))?;
+		self.playlists.retain(|other| other.name != playlist.name);
+		self.playlists.push(playlist);
+		sortPlaylists(&mut self.playlists);
+		Ok(())
+	}
+
+	fn keepPlaylist(&mut self, playlist: Playlist) -> Result<(), Error> {
+		let is_favourites = playlist.name == FAVOURITES;
+		self.storePlaylist(playlist)?;
+		if is_favourites {
+			self.publishGenres();
+		} else {
+			self.publishPlaylists();
+		}
 		self.publishPlaying()
 	}
 
-	fn listFavourites(&self) -> Vec<String> {
-		let isAvailable = |file: &&String| self.available.iter().any(|source| isInSource(file, source));
-		self.favourites.iter().filter(isAvailable).cloned().collect()
+	// Playlists from other programs can have only the file names
+	fn completePlaylists(&mut self) -> Result<(), Error> {
+		for mut playlist in self.playlists.clone() {
+			let mut has_changed = false;
+			for song in playlist.songs.iter_mut().filter(|song| song.title.is_empty()) {
+				if let Some(found) = self.findSong(&song.file)? {
+					*song = found;
+					has_changed = true;
+				}
+			}
+			if has_changed {
+				self.storePlaylist(playlist)?;
+			}
+		}
+		Ok(())
+	}
+
+	fn findSong(&mut self, file: &str) -> Result<Option<SavedSong>, Error> {
+		let song = self.send(&["find", &format!("(file == {})", quote(file))])?;
+		Ok(getField(&song, "file").map(|file| SavedSong {
+			file: file.to_string(),
+			title: readTitle(&song),
+			artist: getField(&song, "Artist").unwrap_or_default().to_string(),
+			album: getField(&song, "Album").unwrap_or_default().to_string(),
+			seconds: getField(&song, "duration")
+				.and_then(|value| value.parse::<f64>().ok())
+				.unwrap_or(0.0)
+				.round() as u32,
+		}))
+	}
+
+	fn listPlaylistSongs(&self, name: &str) -> Vec<String> {
+		let isAvailable = |file: &String| self.available.iter().any(|source| isInSource(file, source));
+		let songs = self.findPlaylist(name).into_iter().flat_map(|playlist| &playlist.songs);
+		songs.map(|song| song.file.clone()).filter(isAvailable).collect()
 	}
 
 	fn publishGenres(&self) {
 		let Some(library) = &self.library else { return };
 		let mut genres = library.genres.clone();
-		let song_count = self.listFavourites().len() as u32;
+		let song_count = self.listPlaylistSongs(FAVOURITES).len() as u32;
 		if song_count > 0 && !genres.is_empty() {
 			let selection = Selection::Favourites;
 			genres.insert(1, Group { selection, song_count });
 		}
 		(self.publish)(Update::Genres(genres));
+	}
+
+	fn publishPlaylists(&self) {
+		let playlists = self.playlists.iter().filter(|playlist| playlist.name != FAVOURITES);
+		let groups = playlists.map(|playlist| PlaylistGroup {
+			name: playlist.name.clone(),
+			song_count: self.listPlaylistSongs(&playlist.name).len() as u32,
+			files: playlist.songs.iter().map(|song| song.file.clone()).collect(),
+		});
+		(self.publish)(Update::Playlists(groups.collect()));
 	}
 
 	fn skip(&mut self, step: isize) -> Result<(), Error> {
@@ -844,6 +963,16 @@ impl<P: Fn(Update)> Worker<P> {
 		if self.current.is_none() {
 			return Ok(());
 		}
+		let playlist_songs = match &selection {
+			Selection::Favourites | Selection::Playlist(_) => {
+				let songs = self.listPlaylistSongs(selection.title());
+				if songs.is_empty() {
+					return Ok(());
+				}
+				songs
+			}
+			_ => Vec::new(),
+		};
 		if self.fader.is_none() {
 			self.setVolume();
 		}
@@ -854,7 +983,7 @@ impl<P: Fn(Update)> Worker<P> {
 				Some(filter) => self.send(&["findadd", &filter]).map(|_| ())?,
 				None => self.send(&["add", "/"]).map(|_| ())?,
 			},
-			Selection::Favourites => self.addFavourites()?,
+			Selection::Favourites | Selection::Playlist(_) => self.addSongs(&playlist_songs)?,
 			Selection::Unsorted => self.addMatches("genre", "")?,
 			Selection::Genre(name) => self.addMatches("genre", name)?,
 			Selection::Artist(name) => self.addMatches("albumartist", name)?,
@@ -897,10 +1026,10 @@ impl<P: Fn(Update)> Worker<P> {
 		self.send(&["findadd", &filter]).map(|_| ())
 	}
 
-	fn addFavourites(&mut self) -> Result<(), Error> {
-		for file in self.listFavourites() {
-			match self.send(&["add", &file]) {
-				Err(Error::Rejected(message)) => eprintln!("!! skipped a favourite: {message}"),
+	fn addSongs(&mut self, files: &[String]) -> Result<(), Error> {
+		for file in files {
+			match self.send(&["add", file]) {
+				Err(Error::Rejected(message)) => eprintln!("!! skipped a song: {message}"),
 				result => result.map(|_| ())?,
 			}
 		}
@@ -1031,7 +1160,9 @@ impl<P: Fn(Update)> Worker<P> {
 			return Ok(());
 		}
 		self.library = library;
+		self.completePlaylists()?;
 		self.publishGenres();
+		self.publishPlaylists();
 		if let Some(library) = &self.library {
 			(self.publish)(Update::Artists(library.artists.clone()));
 			(self.publish)(Update::Albums(library.albums.clone()));
@@ -1072,13 +1203,6 @@ impl<P: Fn(Update)> Worker<P> {
 
 fn playlistDir(data_dir: &Path) -> PathBuf {
 	data_dir.join("playlists")
-}
-
-fn readPlaylist(text: &str) -> Vec<String> {
-	text.lines()
-		.filter(|line| !line.is_empty() && !line.starts_with('#'))
-		.map(str::to_string)
-		.collect()
 }
 
 fn isInSource(file: &str, source: &str) -> bool {
@@ -1800,8 +1924,11 @@ done
 		harness.waitForSong("a full heart", |playing| {
 			playing.is_favourite && playing.file == favourite.file
 		});
-		let saved = fs::read_to_string(folder.join("data/playlists").join(FAVOURITES)).unwrap();
-		assert_eq!(readPlaylist(&saved), std::slice::from_ref(&favourite.file));
+		let saved = loadPlaylists(&folder.join("data/playlists"));
+		assert_eq!(saved[0].name, FAVOURITES);
+		assert_eq!(saved[0].songs[0].file, favourite.file);
+		assert_eq!(saved[0].songs[0].title, favourite.title);
+		assert!(saved[0].songs[0].seconds > 0);
 		harness.requests.send(Request::Play(Selection::Favourites)).unwrap();
 		harness.waitForSong("only the favourite", |playing| {
 			playing.selection == Some(Selection::Favourites) && playing.file == favourite.file && playing.is_playing
@@ -1811,6 +1938,56 @@ done
 			matches!(update, Update::Genres(_)) && countFavourites(update).is_none()
 		});
 		harness.waitForSong("an empty heart", |playing| !playing.is_favourite);
+
+		let change = |name: &str, file: &str, change| {
+			let (reply, result) = channel();
+			let (name, file) = (name.to_string(), file.to_string());
+			let request = Request::ChangePlaylist {
+				name,
+				file,
+				change,
+				reply,
+			};
+			harness.requests.send(request).unwrap();
+			result.recv_timeout(Duration::from_secs(5)).unwrap()
+		};
+		use PlaylistChange::{Add, Create, Remove};
+		let song = found[0].file.as_str();
+		let others = search("sines tone");
+		let other = &others.iter().find(|other| other.file != song).unwrap().file;
+		let expectFiles = |files: &[&str]| {
+			harness.waitFor(
+				"the songs of the playlist",
+				|update| matches!(update, Update::Playlists(playlists) if playlists[0].name == "AC-DC" && playlists[0].files == files),
+			);
+		};
+		change("AC/DC", song, Create).unwrap();
+		change("AC-DC", other, Add).unwrap();
+		expectFiles(&[song, other]);
+		change("AC-DC", song, Remove).unwrap();
+		expectFiles(&[other]);
+		for (name, file, wrong, problem) in [
+			("ac-dc", song, Create, "already a playlist"),
+			("favourites", song, Create, "already a playlist"),
+			(" ", song, Create, "Type a name"),
+			("AC-DC", other, Add, "already in"),
+			("AC-DC", "USB/gone.mp3", Add, "not there"),
+			("AC-DC", song, Remove, "not in"),
+		] {
+			assert!(
+				change(name, file, wrong).unwrap_err().contains(problem),
+				"{name} {wrong:?}"
+			);
+		}
+		let party = Selection::Playlist("AC-DC".into());
+		harness
+			.requests
+			.send(Request::Play(Selection::Playlist("gone".into())))
+			.unwrap();
+		harness.requests.send(Request::Play(party.clone())).unwrap();
+		harness.waitForSong("the playlist to start", |playing| {
+			playing.selection.as_ref() == Some(&party) && playing.is_playing
+		});
 
 		for (selection, title) in [
 			(Selection::Genre("Rock \"n\" Roll".into()), "Quoted"),

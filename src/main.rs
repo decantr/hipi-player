@@ -6,6 +6,7 @@ mod dac;
 #[cfg(target_os = "linux")]
 mod display;
 mod mpd;
+mod playlists;
 mod settings;
 mod sources;
 mod tailscale;
@@ -108,6 +109,7 @@ fn connectCallbacks(app: &App, requests: std::sync::mpsc::Sender<Request>) {
 			MusicKind::All => Selection::All,
 			MusicKind::Favourites => Selection::Favourites,
 			MusicKind::Unsorted => Selection::Unsorted,
+			MusicKind::Playlist => Selection::Playlist(item.name.into()),
 			MusicKind::Genre => Selection::Genre(item.name.into()),
 			MusicKind::Artist => Selection::Artist(item.name.into()),
 			MusicKind::Album => Selection::Album {
@@ -152,6 +154,8 @@ fn showUpdate(app: &App, update: Update, cover: Option<cover::Pixels>) {
 		Update::Albums(albums) => {
 			app.set_albums(ModelRc::new(VecModel::from_iter(albums.iter().map(buildMusicItem))));
 		}
+		// The screen only has Favourites. The web page has the rest
+		Update::Playlists(_) => {}
 		Update::Playing(playing) => {
 			app.set_has_song(!playing.file.is_empty());
 			app.set_is_airplay(playing.is_airplay);
@@ -220,6 +224,7 @@ fn buildMusicItem(selection: &Selection) -> MusicItem {
 		Selection::All => (MusicKind::All, "", ""),
 		Selection::Favourites => (MusicKind::Favourites, "", ""),
 		Selection::Unsorted => (MusicKind::Unsorted, "", ""),
+		Selection::Playlist(name) => (MusicKind::Playlist, name.as_str(), ""),
 		Selection::Genre(name) => (MusicKind::Genre, name.as_str(), ""),
 		Selection::Artist(name) => (MusicKind::Artist, name.as_str(), ""),
 		Selection::Album { title, artist } => (MusicKind::Album, title.as_str(), artist.as_str()),
