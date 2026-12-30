@@ -13,6 +13,7 @@ let library = { genres: [], artists: [], albums: [] };
 let tab = "genres";
 let songs = [];
 let search_text = "";
+let search_state = "";
 let search_timer;
 let poll_timer;
 
@@ -172,6 +173,19 @@ function buildMessage(text) {
 	return message;
 }
 
+function buildSearchMessage() {
+	if (search_state !== "searching") {
+		return search_state === "failed" ? [buildMessage("Could not search the songs")] : [];
+	}
+	const message = buildMessage("Searching songs…");
+	message.className = "searching";
+	const spinner = document.createElement("i");
+	spinner.className = "icon";
+	setIcon(spinner, "spinner");
+	message.prepend(spinner);
+	return [message];
+}
+
 function isShortcut(item) {
 	return SHORTCUTS.includes(item.selection.kind);
 }
@@ -204,6 +218,7 @@ function showResults() {
 			...buildSection("Albums", findMatches(lists.albums)),
 			...buildSection("Genres", findMatches(lists.genres)),
 			...buildSection("Songs", songs.map(buildSongRow)),
+			...buildSearchMessage(),
 		]
 		: lists[tab].map(buildMusicRow);
 	const empty_text = search_text ? "Nothing found" : "No music found";
@@ -212,20 +227,25 @@ function showResults() {
 
 async function searchSongs() {
 	const text = search_text;
+	let found = [];
+	let new_state = "";
 	try {
-		const found = await ask("/api/search", { text });
-		if (text === search_text) {
-			songs = found;
-			showResults();
-		}
+		found = await ask("/api/search", { text });
 	} catch (error) {
 		console.warn(error);
+		new_state = "failed";
+	}
+	if (text === search_text) {
+		songs = found;
+		search_state = new_state;
+		showResults();
 	}
 }
 
 find("search").addEventListener("input", (event) => {
 	search_text = event.target.value.trim();
 	songs = [];
+	search_state = search_text ? "searching" : "";
 	clearTimeout(search_timer);
 	if (search_text) {
 		search_timer = setTimeout(searchSongs, SEARCH_DELAY);

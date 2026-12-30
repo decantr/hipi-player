@@ -145,6 +145,24 @@ main {
 	text-align: center;
 }
 
+#results > .searching {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	gap: 12px;
+}
+
+.searching .icon {
+	color: var(--accent);
+	animation: spin 1s linear infinite;
+}
+
+@keyframes spin {
+	to {
+		rotate: 360deg;
+	}
+}
+
 .row {
 	width: 100%;
 	min-height: 60px;

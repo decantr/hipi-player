@@ -16,7 +16,7 @@ const HTML: &str = "text/html; charset=utf-8";
 const CSS: &str = "text/css; charset=utf-8";
 const SCRIPT: &str = "text/javascript; charset=utf-8";
 const SVG: &str = "image/svg+xml";
-const FILES: [(&str, &str, &str); 14] = [
+const FILES: [(&str, &str, &str); 15] = [
 	("/", HTML, include_str!("../web/index.html")),
 	("/style.css", CSS, include_str!("../web/style.css")),
 	("/app.js", SCRIPT, include_str!("../web/app.js")),
@@ -33,6 +33,7 @@ const FILES: [(&str, &str, &str); 14] = [
 	("/icons/pause.svg", SVG, include_str!("../ui/icons/pause.svg")),
 	("/icons/play.svg", SVG, include_str!("../ui/icons/play.svg")),
 	("/icons/previous.svg", SVG, include_str!("../ui/icons/previous.svg")),
+	("/icons/spinner.svg", SVG, include_str!("../ui/icons/spinner.svg")),
 	("/icons/stop.svg", SVG, include_str!("../ui/icons/stop.svg")),
 	("/icons/usb.svg", SVG, include_str!("../ui/icons/usb.svg")),
 ];
