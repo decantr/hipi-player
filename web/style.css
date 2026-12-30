@@ -855,10 +855,13 @@ dialog .row .icon:first-child {
 	}
 
 	#cover,
-	#upcoming .row {
+	#upcoming .row,
+	#upcoming .remove {
 		background: var(--button);
 	}
 
+	#upcoming .dragged .row,
+	#upcoming .remove:active,
 	#upcoming .row:active {
 		background: var(--pressed);
 	}

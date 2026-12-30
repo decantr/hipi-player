@@ -19,7 +19,7 @@ let open_name = null;
 let is_adding = false;
 let shown_playlist;
 let dragged;
-let removed_song;
+let undo;
 let message_timer;
 let old_name;
 let is_watching = false;
@@ -59,7 +59,7 @@ async function update(seen_version) {
 	}
 	if (new_state.upcoming_version !== upcoming.version) {
 		upcoming = await ask("/api/upcoming");
-		find("upcoming-songs").replaceChildren(...upcoming.songs.map(buildUpcomingRow));
+		showUpcoming();
 	}
 	const has_new_selection = !isSame(state.selection, new_state.selection);
 	state = new_state;
@@ -332,11 +332,19 @@ async function pickPlaylist(name, change) {
 	showPickerRows();
 }
 
-function buildUpcomingRow(song) {
-	return buildRow(song, () => {
-		send("play_song", { id: song.id });
-		find("playing").scrollTop = 0;
+function showUpcoming() {
+	// New rows would end a drag that is in progress
+	if (dragged) {
+		return;
+	}
+	const rows = upcoming.songs.map((song) => {
+		const row = buildRow(song, () => {
+			send("play_song", { id: song.id });
+			find("playing").scrollTop = 0;
+		});
+		return buildListedRow(upcoming_list, song.id, song, row);
 	});
+	find("upcoming-songs").replaceChildren(...rows);
 }
 
 function buildMessage(text) {
@@ -461,26 +469,28 @@ function showPlaylist() {
 	find("delete").hidden = is_favourites;
 	find("shuffle").disabled = !playlist.song_count;
 	find("play-in-order").disabled = !playlist.song_count;
-	const rows = playlist.songs.map((song) => buildListedRow(playlist, song, playing_file));
+	const rows = playlist.songs.map((song) => {
+		const item = { title: song.title, artist: song.is_available ? song.artist : "Not connected" };
+		const row = buildRow(item, () => startMusic("play_in_order", { selection: playlist.selection, file: song.file }));
+		row.disabled = !song.is_available;
+		row.classList.toggle("current", song.file === playing_file);
+		return buildListedRow(playlist_list, song.file, song, row);
+	});
 	find("playlist-songs").replaceChildren(...(rows.length ? rows : [buildMessage("No songs yet")]));
 }
 
-function buildListedRow(playlist, song, playing_file) {
+function buildListedRow(list, key, song, row) {
 	const box = document.createElement("div");
 	box.className = "listed";
-	box.dataset.file = song.file;
-	const detail = song.is_available ? song.artist : "Not connected";
-	const row = buildRow({ title: song.title, artist: detail }, () => startMusic("play_in_order", { selection: playlist.selection, file: song.file }));
-	row.disabled = !song.is_available;
-	row.classList.toggle("current", song.file === playing_file);
+	box.dataset.key = key;
 	const time = document.createElement("small");
 	time.textContent = formatTime(song.seconds);
 	row.append(time);
 	const handle = buildIconButton("handle", "handle", `Move ${song.title}. Use the up and down arrow keys`);
-	handle.addEventListener("pointerdown", (event) => startDrag(event, box));
-	handle.addEventListener("keydown", (event) => moveWithKeys(event, box));
+	handle.addEventListener("pointerdown", (event) => startDrag(event, box, list));
+	handle.addEventListener("keydown", (event) => moveWithKeys(event, box, list));
 	const remove = buildIconButton("remove", "cross", `Remove ${song.title}`);
-	remove.addEventListener("click", () => removeSong(song));
+	remove.addEventListener("click", () => list.remove(song));
 	box.append(row, handle, remove);
 	return box;
 }
@@ -507,15 +517,28 @@ async function changeOpenPlaylist(change, details) {
 		await changePlaylist(open_name, change, details);
 		return true;
 	} catch (error) {
-		showMessage(error.message);
+		showMessage("library", error.message);
 		return false;
 	}
 }
 
-function showMessage(text, song) {
-	removed_song = song;
+async function changeQueue(change, details) {
+	try {
+		await ask("/api/queue", { change, ...details });
+		return true;
+	} catch (error) {
+		showMessage("playing", error.message);
+		return false;
+	} finally {
+		await update().catch(console.warn);
+	}
+}
+
+function showMessage(pane, text, new_undo) {
+	undo = new_undo;
+	find(pane).append(find("message"));
 	setText("message-text", text);
-	find("undo").hidden = !song;
+	find("undo").hidden = !undo;
 	find("message").hidden = false;
 	clearTimeout(message_timer);
 	message_timer = setTimeout(hideMessage, MESSAGE_TIME);
@@ -531,11 +554,29 @@ function hideMessage() {
 async function removeSong(song) {
 	const name = open_name;
 	if (await changeOpenPlaylist("remove", { file: song.file }) && open_name === name) {
-		showMessage(`Removed ${song.title}`, song);
+		showMessage("library", `Removed ${song.title}`, () => changeOpenPlaylist("restore", { file: song.file }));
 	}
 }
 
-function startDrag(event, box) {
+async function moveSong(file, position) {
+	await changeOpenPlaylist("move", { file, position });
+}
+
+async function removeUpcoming(song) {
+	if (await changeQueue("remove", { id: song.id })) {
+		showMessage("playing", `Removed ${song.title}`, () => changeQueue("restore", { id: song.id }));
+	}
+}
+
+async function moveUpcoming(id, position) {
+	const others = upcoming.songs.filter((song) => song.id !== id);
+	await changeQueue("move", { id, after: position ? others[position - 1].id : null });
+}
+
+const playlist_list = { rows: "playlist-songs", pane: "library", move: moveSong, remove: removeSong };
+const upcoming_list = { rows: "upcoming-songs", pane: "playing", move: moveUpcoming, remove: removeUpcoming };
+
+function startDrag(event, box, list) {
 	if (event.button || dragged) {
 		return;
 	}
@@ -543,7 +584,7 @@ function startDrag(event, box) {
 	const handle = event.currentTarget;
 	handle.setPointerCapture(event.pointerId);
 	const start = box.getBoundingClientRect().top;
-	dragged = { box, y: event.clientY, grab: event.clientY - start, old_place: findPlace(box) };
+	dragged = { box, list, y: event.clientY, grab: event.clientY - start, old_place: findPlace(box) };
 	box.classList.add("dragged");
 	const follow = (move) => {
 		dragged.y = move.clientY;
@@ -564,12 +605,12 @@ function drag() {
 	if (!dragged) {
 		return;
 	}
-	const list = find("library");
-	const edges = list.getBoundingClientRect();
+	const pane = find(dragged.list.pane);
+	const edges = pane.getBoundingClientRect();
 	if (dragged.y < edges.top + SCROLL_EDGE) {
-		list.scrollTop -= SCROLL_STEP;
+		pane.scrollTop -= SCROLL_STEP;
 	} else if (dragged.y > edges.bottom - SCROLL_EDGE) {
-		list.scrollTop += SCROLL_STEP;
+		pane.scrollTop += SCROLL_STEP;
 	}
 	placeDragged();
 	requestAnimationFrame(drag);
@@ -593,46 +634,42 @@ function placeDragged() {
 	box.style.translate = `0 ${top - box.getBoundingClientRect().top}px`;
 }
 
-function endDrag(is_done) {
+async function endDrag(is_done) {
 	if (is_done) {
 		placeDragged();
 	}
-	const { box, old_place } = dragged;
+	const { box, list, old_place } = dragged;
 	const place = findPlace(box);
 	dragged = undefined;
 	box.classList.remove("dragged");
 	box.style.translate = "";
 	if (is_done && place !== old_place) {
-		moveSong(box.dataset.file, place);
-	} else {
-		redrawPlaylist();
+		await list.move(box.dataset.key, place);
 	}
+	redrawLists();
 }
 
 function findPlace(box) {
 	return [...box.parentElement.children].indexOf(box);
 }
 
-function redrawPlaylist() {
+function redrawLists() {
 	shown_playlist = undefined;
 	showPlaylist();
+	showUpcoming();
 }
 
-async function moveSong(file, position) {
-	await changeOpenPlaylist("move", { file, position });
-	redrawPlaylist();
-}
-
-async function moveWithKeys(event, box) {
+async function moveWithKeys(event, box, list) {
 	const step = { ArrowUp: -1, ArrowDown: 1 }[event.key];
 	const position = findPlace(box) + step;
 	if (!step || position < 0 || position >= box.parentElement.children.length) {
 		return;
 	}
 	event.preventDefault();
-	const { file } = box.dataset;
-	await moveSong(file, position);
-	const moved = [...find("playlist-songs").children].find((other) => other.dataset.file === file);
+	const { key } = box.dataset;
+	await list.move(key, position);
+	redrawLists();
+	const moved = [...find(list.rows).children].find((other) => other.dataset.key === key);
 	moved?.querySelector(".handle").focus();
 }
 
@@ -775,7 +812,7 @@ find("add-songs").addEventListener("click", () => setAdding(true));
 find("close-adding").addEventListener("click", () => setAdding(false));
 find("undo").addEventListener("click", () => {
 	hideMessage();
-	changeOpenPlaylist("restore", { file: removed_song.file });
+	undo();
 });
 find("naming-form").addEventListener("submit", (event) => {
 	event.preventDefault();

@@ -3,7 +3,7 @@ use crate::playlists::FAVOURITES;
 use crate::search::{Index, Query};
 use crate::settings::ScreenSwitch;
 use crate::worker::{
-	Group, Playing, PlaylistChange, PlaylistGroup, Request, Selection, SongSource, UpcomingSong, Update,
+	Group, Playing, PlaylistChange, PlaylistGroup, QueueChange, Request, Selection, SongSource, UpcomingSong, Update,
 };
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -344,7 +344,13 @@ fn answer(request: &mut tiny_http::Request, state: &SharedState, requests: &Send
 			Err(status) => replyStatus(status),
 		},
 		(Method::Post, "/api/playlist") => match readBody(request) {
-			Ok(change) => changePlaylist(change, requests),
+			Ok(SongChange { name, change }) => {
+				sendChange(requests, |reply| Request::ChangePlaylist { name, change, reply })
+			}
+			Err(status) => replyStatus(status),
+		},
+		(Method::Post, "/api/queue") => match readBody::<QueueChange>(request) {
+			Ok(change) => sendChange(requests, |reply| Request::ChangeQueue { change, reply }),
 			Err(status) => replyStatus(status),
 		},
 		(Method::Post, "/api/search") => match readBody::<Search>(request) {
@@ -431,13 +437,12 @@ fn findMusic(text: &str, state: &SharedState, requests: &Sender<Request>) -> Rep
 	replyJson(&answer)
 }
 
-fn changePlaylist(change: SongChange, requests: &Sender<Request>) -> Reply {
+fn sendChange(
+	requests: &Sender<Request>,
+	buildRequest: impl FnOnce(Sender<Result<String, String>>) -> Request,
+) -> Reply {
 	let (reply_to, result) = channel();
-	let _ = requests.send(Request::ChangePlaylist {
-		name: change.name,
-		change: change.change,
-		reply: reply_to,
-	});
+	let _ = requests.send(buildRequest(reply_to));
 	match result.recv_timeout(REPLY_TIMEOUT) {
 		Ok(Ok(name)) => replyJson(&json!({ "name": name })),
 		Ok(Err(problem)) => reply(problem.into_bytes(), "text/plain; charset=utf-8", "no-store").with_status_code(409),
@@ -568,6 +573,7 @@ mod tests {
 			id: "7".into(),
 			title: "Urgent".into(),
 			artist: "Foreigner".into(),
+			seconds: 270,
 		}]));
 		let upcoming = read("/api/upcoming");
 		assert_ne!(upcoming["version"], old_version);
@@ -576,6 +582,19 @@ mod tests {
 		let play = json!({"command": "play_song", "id": upcoming["songs"][0]["id"]});
 		assert_eq!(page.post("/api/command", &play.to_string()).0, 204);
 		assert!(matches!(page.received.recv().unwrap(), Request::PlaySong(id) if id == "7"));
+
+		thread::scope(|scope| {
+			let port = page.port;
+			let start = "POST /api/queue HTTP/1.1\r\nContent-Type: application/json";
+			let answer = scope.spawn(move || ask(port, start, r#"{"change":"move","id":"7","after":null}"#));
+			let Request::ChangeQueue { change, reply } = page.received.recv().unwrap() else {
+				unreachable!()
+			};
+			let (id, after) = ("7".into(), None);
+			assert_eq!(change, QueueChange::Move { id, after });
+			reply.send(Err("Gone".into())).unwrap();
+			assert_eq!(answer.join().unwrap(), (409, "Gone".into()));
+		});
 	}
 
 	#[test]

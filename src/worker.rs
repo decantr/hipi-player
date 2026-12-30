@@ -87,6 +87,7 @@ pub struct UpcomingSong {
 	pub id: String,
 	pub title: String,
 	pub artist: String,
+	pub seconds: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -154,6 +155,20 @@ pub enum PlaylistChange {
 	Delete,
 }
 
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(tag = "change", rename_all = "snake_case")]
+pub enum QueueChange {
+	Move { id: String, after: Option<String> },
+	Remove { id: String },
+	Restore { id: String },
+}
+
+struct QueuedSong {
+	id: String,
+	file: String,
+	after: Option<String>,
+}
+
 enum Order<'a> {
 	Shuffled,
 	ShuffledAfter(&'a str),
@@ -176,6 +191,10 @@ pub enum Request {
 	ChangePlaylist {
 		name: String,
 		change: PlaylistChange,
+		reply: Sender<Result<String, String>>,
+	},
+	ChangeQueue {
+		change: QueueChange,
 		reply: Sender<Result<String, String>>,
 	},
 	TogglePlay,
@@ -236,6 +255,7 @@ pub struct Worker<P: Fn(Update)> {
 	song_index: Option<Index<FoundSong>>,
 	playlists: Vec<Playlist>,
 	last_removed: Option<(String, usize, SavedSong)>,
+	last_unqueued: Option<QueuedSong>,
 	needs_cover: bool,
 	queue_position: Option<(usize, usize)>,
 	skip_to: Option<usize>,
@@ -280,6 +300,7 @@ impl<P: Fn(Update)> Worker<P> {
 			song_index: None,
 			playlists,
 			last_removed: None,
+			last_unqueued: None,
 			needs_cover: false,
 			queue_position: None,
 			skip_to: None,
@@ -856,6 +877,13 @@ impl<P: Fn(Update)> Worker<P> {
 			Request::ChangePlaylist { name, change, reply } => {
 				let _ = reply.send(self.changePlaylist(&name, change));
 			}
+			Request::ChangeQueue { change, reply } => {
+				let result = self.changeQueue(change).and_then(|id| {
+					self.refresh().map_err(|error| error.to_string())?;
+					Ok(id)
+				});
+				let _ = reply.send(result);
+			}
 			Request::PlaySong(_)
 			| Request::TogglePlay
 			| Request::Next
@@ -971,6 +999,75 @@ impl<P: Fn(Update)> Worker<P> {
 		song.ok_or("This song is not there any more".into())
 	}
 
+	fn changeQueue(&mut self, change: QueueChange) -> Result<String, String> {
+		match change {
+			QueueChange::Move { id, after } => {
+				self.findUpcomingSong(&id)?;
+				self.placeAfter(&id, after.as_deref())?;
+				Ok(id)
+			}
+			QueueChange::Remove { id } => {
+				let (position, file) = self.findUpcomingSong(&id)?;
+				let length = self.queue_position.map_or(1, |(_, length)| length.max(1));
+				let before = ((position + length - 1) % length).to_string();
+				let before = self
+					.send(&["playlistinfo", &before])
+					.map_err(|error| error.to_string())?;
+				self.send(&["deleteid", &id]).map_err(|error| error.to_string())?;
+				let after = getField(&before, "Id").map(str::to_string);
+				self.last_unqueued = Some(QueuedSong {
+					id: id.clone(),
+					file,
+					after,
+				});
+				Ok(id)
+			}
+			QueueChange::Restore { id } => {
+				let song = self.last_unqueued.take_if(|song| song.id == id);
+				let song = song.ok_or("It is too late to undo this")?;
+				let added = self.send(&["addid", &song.file]).map_err(|error| error.to_string())?;
+				let id = getField(&added, "Id").unwrap_or_default().to_string();
+				// The song before it can be gone by now
+				let after = song.after.filter(|after| self.findQueued(after).is_ok());
+				self.placeAfter(&id, after.as_deref())?;
+				Ok(id)
+			}
+		}
+	}
+
+	fn findQueued(&mut self, id: &str) -> Result<(usize, String), String> {
+		let song = self.send(&["playlistid", id]).unwrap_or_default();
+		let position = getField(&song, "Pos").and_then(|position| position.parse().ok());
+		let file = getField(&song, "file").map(str::to_string);
+		position.zip(file).ok_or("This song is not in the list any more".into())
+	}
+
+	fn findUpcomingSong(&mut self, id: &str) -> Result<(usize, String), String> {
+		if self.readCurrentId()?.as_deref() == Some(id) {
+			return Err("This song is playing now".into());
+		}
+		self.findQueued(id)
+	}
+
+	fn readCurrentId(&mut self) -> Result<Option<String>, String> {
+		let status = self.send(&["status"]).map_err(|error| error.to_string())?;
+		Ok(getField(&status, "songid").map(str::to_string))
+	}
+
+	fn placeAfter(&mut self, id: &str, after: Option<&str>) -> Result<(), String> {
+		let after = match after {
+			Some(after) => after.to_string(),
+			None => self.readCurrentId()?.ok_or("Nothing is playing")?,
+		};
+		let (old_position, _) = self.findQueued(id)?;
+		let (place, _) = self.findQueued(&after)?;
+		// Taking the song out first moves the songs behind it up by one
+		let position = if old_position <= place { place } else { place + 1 };
+		self.send(&["moveid", id, &position.to_string()])
+			.map(|_| ())
+			.map_err(|error| error.to_string())
+	}
+
 	fn findPlaylist(&self, name: &str) -> Option<&Playlist> {
 		self.playlists.iter().find(|playlist| playlist.name == name)
 	}
@@ -1022,10 +1119,7 @@ impl<P: Fn(Update)> Worker<P> {
 			title: readTitle(&song),
 			artist: getField(&song, "Artist").unwrap_or_default().to_string(),
 			album: getField(&song, "Album").unwrap_or_default().to_string(),
-			seconds: getField(&song, "duration")
-				.and_then(|value| value.parse::<f64>().ok())
-				.unwrap_or(0.0)
-				.round() as u32,
+			seconds: readSeconds(&song),
 		}))
 	}
 
@@ -1139,6 +1233,7 @@ impl<P: Fn(Update)> Worker<P> {
 			self.setVolume();
 		}
 		self.resume_point = None;
+		self.last_unqueued = None;
 		self.send(&["clear"])?;
 		match &selection {
 			Selection::All => match self.availableFilter(None) {
@@ -1551,8 +1646,14 @@ fn readSongs(fields: &Fields) -> Vec<UpcomingSong> {
 			id: getField(song, "Id").unwrap_or_default().to_string(),
 			title: readTitle(song),
 			artist: getField(song, "Artist").unwrap_or_default().to_string(),
+			seconds: readSeconds(song),
 		})
 		.collect()
+}
+
+fn readSeconds(song: &[(String, String)]) -> u32 {
+	let duration = getField(song, "duration").and_then(|value| value.parse::<f64>().ok());
+	duration.unwrap_or(0.0).round() as u32
 }
 
 fn readFoundSongs(fields: &Fields) -> Vec<(FoundSong, Vec<String>)> {
@@ -2313,6 +2414,68 @@ done
 		) else {
 			unreachable!()
 		};
+		let changeQueue = |change| {
+			let (reply, result) = channel();
+			harness.requests.send(Request::ChangeQueue { change, reply }).unwrap();
+			result.recv_timeout(Duration::from_secs(5)).unwrap()
+		};
+		let ids: Vec<_> = songs.iter().map(|song| song.id.as_str()).collect();
+		let moveAfter = |id: &str, after: Option<&str>| {
+			changeQueue(QueueChange::Move {
+				id: id.into(),
+				after: after.map(str::to_string),
+			})
+		};
+		let unqueue = |id: &str| changeQueue(QueueChange::Remove { id: id.into() });
+		let requeue = |id: &str| changeQueue(QueueChange::Restore { id: id.into() });
+		let expectQueue = |ids: &[&str]| {
+			harness.waitFor("the changed queue", |update| {
+				matches!(update, Update::Upcoming(songs) if songs.iter().map(|song| song.id.as_str()).eq(ids.iter().copied()))
+			});
+		};
+		assert!(songs.iter().all(|song| song.seconds == 20));
+		moveAfter(ids[3], None).unwrap();
+		expectQueue(&[ids[3], ids[0], ids[1], ids[2], ids[4]]);
+		moveAfter(ids[3], Some(ids[2])).unwrap();
+		expectQueue(&ids);
+		unqueue(ids[2]).unwrap();
+		expectQueue(&[ids[0], ids[1], ids[3], ids[4]]);
+		assert!(unqueue(ids[2]).unwrap_err().contains("not in the list"));
+		assert!(moveAfter(ids[2], None).unwrap_err().contains("not in the list"));
+		assert!(requeue(ids[1]).unwrap_err().contains("too late"));
+		let again = requeue(ids[2]).unwrap();
+		expectQueue(&[ids[0], ids[1], &again, ids[3], ids[4]]);
+		assert!(requeue(ids[2]).unwrap_err().contains("too late"));
+
+		harness.requests.send(Request::PlaySong(ids[3].into())).unwrap();
+		let Update::Upcoming(after) = harness.waitFor(
+			"the list to continue from the start",
+			|update| matches!(update, Update::Upcoming(songs) if songs.len() == 5 && songs[0].id == ids[4]),
+		) else {
+			unreachable!()
+		};
+		let first = after[1].id.as_str();
+		assert!(unqueue(ids[3]).unwrap_err().contains("playing now"));
+		moveAfter(&again, Some(ids[4])).unwrap();
+		expectQueue(&[ids[4], &again, first, ids[0], ids[1]]);
+		moveAfter(ids[4], Some(first)).unwrap();
+		expectQueue(&[&again, first, ids[4], ids[0], ids[1]]);
+		unqueue(first).unwrap();
+		let first = requeue(first).unwrap();
+		expectQueue(&[&again, &first, ids[4], ids[0], ids[1]]);
+		unqueue(&first).unwrap();
+		unqueue(&again).unwrap();
+		expectQueue(&[ids[4], ids[0], ids[1]]);
+		assert!(requeue(&first).unwrap_err().contains("too late"));
+
+		harness.requests.send(Request::Play(Selection::All)).unwrap();
+		let Update::Upcoming(songs) = harness.waitFor(
+			"a full queue",
+			|update| matches!(update, Update::Upcoming(songs) if songs.len() == 5),
+		) else {
+			unreachable!()
+		};
+		assert!(requeue(&again).unwrap_err().contains("too late"));
 		for index in [3, 2] {
 			harness
 				.requests
