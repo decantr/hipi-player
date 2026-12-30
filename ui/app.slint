@@ -188,6 +188,7 @@ component MusicPage {
 	in property <bool> has-song;
 	in property <bool> is-playing;
 	in property <string> song-title;
+	in property <string> song-artist;
 	in property <bool> is-switching;
 	in property <bool> is-scanning;
 	in-out property <MusicTab> tab;
@@ -310,13 +311,23 @@ component MusicPage {
 					}
 				}
 
-				Text {
-					text: root.song-title;
-					color: Theme.text;
-					font-size: 17px;
-					vertical-alignment: center;
-					overflow: elide;
+				VerticalLayout {
+					alignment: center;
 					horizontal-stretch: 1;
+
+					Text {
+						text: root.song-title;
+						color: Theme.text;
+						font-size: 17px;
+						overflow: elide;
+					}
+
+					if root.song-artist != "": Text {
+						text: root.song-artist;
+						color: Theme.muted;
+						font-size: 14px;
+						overflow: elide;
+					}
 				}
 			}
 		}
@@ -845,6 +856,7 @@ export component App inherits Window {
 					has-song: root.has-song;
 					is-playing: root.is-playing;
 					song-title: root.song-title;
+					song-artist: root.song-artist;
 					is-switching: root.slow-switch != "";
 					play-music(item) => { root.play-music(item); root.page = Page.playing; }
 					is-scanning: root.is-scanning || root.is-scan-new;
