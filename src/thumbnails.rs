@@ -27,13 +27,14 @@ struct Song {
 	file: String,
 	artist: String,
 	album: String,
+	modified: String,
 }
 
 pub struct Thumbnails {
 	port: u16,
 	music: PathBuf,
 	folder: PathBuf,
-	without_cover: Mutex<HashSet<String>>,
+	without_cover: Mutex<HashSet<(String, String)>>,
 }
 
 impl Thumbnails {
@@ -65,6 +66,7 @@ impl Thumbnails {
 			file: read("file"),
 			artist: getField(&fields, "AlbumArtist").map_or_else(|| read("Artist"), str::to_string),
 			album: read("Album"),
+			modified: read("Last-Modified"),
 		};
 		let is_right = match subject {
 			Subject::Song { file } => song.file == *file,
@@ -80,7 +82,8 @@ impl Thumbnails {
 		}
 		// One at a time, so that large covers cannot fill the memory of the Pi
 		let mut without_cover = self.without_cover.lock().unwrap_or_else(PoisonError::into_inner);
-		if without_cover.contains(&song.file) {
+		let version = (song.file.clone(), song.modified.clone());
+		if without_cover.contains(&version) {
 			return None;
 		}
 		if let Some(cover) = readCover(&path) {
@@ -95,7 +98,7 @@ impl Thumbnails {
 			}
 		};
 		let Some(cover) = picture.and_then(|picture| shrink(&picture)) else {
-			without_cover.insert(song.file.clone());
+			without_cover.insert(version);
 			return None;
 		};
 		if let Err(error) = fs::create_dir_all(&self.folder).and_then(|_| fs::write(&path, &cover)) {
@@ -147,6 +150,9 @@ fn shrink(picture: &[u8]) -> Option<Vec<u8>> {
 mod tests {
 	use super::*;
 	use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
+	use lofty::config::WriteOptions;
+	use lofty::picture::{MimeType, Picture};
+	use lofty::tag::{Tag, TagExt, TagType};
 	use std::io::Cursor;
 
 	#[test]
@@ -187,12 +193,41 @@ mod tests {
 	}
 
 	#[test]
+	fn checksAChangedSongAgain() {
+		let folder = std::env::temp_dir().join(format!("hi-pi-thumbnails-{}", std::process::id()));
+		let thumbnails = Thumbnails::new(0, &folder);
+		fs::create_dir_all(&thumbnails.music).unwrap();
+		let path = thumbnails.music.join("one.wav");
+		let header =
+			b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x44\xac\0\0\x88\x58\x01\0\x02\0\x10\0data\x04\0\0\0\0\0\0\0";
+		fs::write(&path, header).unwrap();
+		let song = |modified: &str| Song {
+			file: "one.wav".into(),
+			artist: String::new(),
+			album: String::new(),
+			modified: modified.into(),
+		};
+		assert_eq!(thumbnails.findCover(&song("Monday")), None);
+
+		let mut data = Cursor::new(Vec::new());
+		RgbImage::new(100, 100).write_to(&mut data, ImageFormat::Png).unwrap();
+		let mut tag = Tag::new(TagType::Id3v2);
+		let picture = Picture::unchecked(data.into_inner()).mime_type(MimeType::Png);
+		tag.push_picture(picture.build());
+		tag.save_to_path(&path, WriteOptions::default()).unwrap();
+		assert_eq!(thumbnails.findCover(&song("Monday")), None);
+		assert!(thumbnails.findCover(&song("Tuesday")).is_some());
+		fs::remove_dir_all(&folder).unwrap();
+	}
+
+	#[test]
 	fn sharesACoverWithinAnAlbum() {
 		let name = |file: &str, artist: &str, album: &str| {
 			nameCover(&Song {
 				file: file.into(),
 				artist: artist.into(),
 				album: album.into(),
+				modified: String::new(),
 			})
 		};
 		assert_eq!(name("one", "Queen", "Jazz"), name("two", "Queen", "Jazz"));
