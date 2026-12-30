@@ -5,10 +5,11 @@ use std::time::Duration;
 
 slint::include_modules!();
 
-const PAGES: [(Page, MusicTab, &str); 9] = [
+const PAGES: [(Page, MusicTab, &str); 10] = [
 	(Page::Music, MusicTab::Genres, "genres"),
 	(Page::Music, MusicTab::Artists, "artists"),
 	(Page::Music, MusicTab::Albums, "albums"),
+	(Page::Music, MusicTab::Playlists, "playlists"),
 	(Page::Playing, MusicTab::Genres, "playing"),
 	(Page::Playing, MusicTab::Genres, "airplay"),
 	(Page::Upcoming, MusicTab::Genres, "upcoming"),
@@ -21,8 +22,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let folder = std::env::args().nth(1).ok_or("usage: snapshot <folder> [cover]")?;
 	let app = App::new()?;
 	let names = [
-		"All Music",
-		"Favourites",
 		"Ambient",
 		"Drum & Bass",
 		"Electronic",
@@ -44,6 +43,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 			.iter()
 			.zip(1..)
 			.map(|(name, index)| build(MusicKind::Genre, (name, ""), 12 * index)),
+	)));
+	app.set_all_music_count(3026);
+	app.set_favourites_count(8);
+	let playlists = [("Party", 42), ("Road Trip", 118), ("Not Filled Yet", 0)];
+	app.set_playlists(ModelRc::new(VecModel::from_iter(
+		playlists.map(|(name, song_count)| build(MusicKind::Playlist, (name, ""), song_count)),
 	)));
 	let artists = [
 		"AC/DC",
@@ -149,6 +154,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 				app.set_tab(*tab);
 				if matches!(*name, "scanning" | "empty") {
 					app.set_genres(ModelRc::default());
+					app.set_all_music_count(0);
+					app.set_favourites_count(0);
 					app.set_has_song(false);
 					app.set_is_scanning(*name == "scanning");
 				}

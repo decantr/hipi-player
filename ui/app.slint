@@ -1,7 +1,7 @@
-import { Theme, Spinner, IconButton, TextButton, TabButton, Tile, Header } from "theme.slint";
+import { Theme, Spinner, IconButton, TextButton, SideTab, Shortcut, Tile, Header } from "theme.slint";
 
 export enum MusicKind { all, favourites, unsorted, genre, artist, album, playlist }
-export enum MusicTab { genres, artists, albums }
+export enum MusicTab { genres, artists, albums, playlists }
 export enum Page { music, playing, upcoming, settings }
 
 export struct MusicItem {
@@ -141,7 +141,7 @@ component MusicList {
 			subtitle: self.item.artist;
 			detail: self.item.song-count > 0 ? self.item.song-count : "";
 			is-active: root.current.title != "" && self.item.kind == root.current.kind && self.item.name == root.current.name && self.item.artist == root.current.artist;
-			enabled: !root.is-switching;
+			enabled: !root.is-switching && (self.item.kind != MusicKind.playlist || self.item.song-count > 0);
 			clicked => { root.play(self.item); }
 		}
 	}
@@ -180,10 +180,124 @@ component EmptyList {
 	}
 }
 
+component TabList {
+	in property <MusicTab> tab;
+	in property <[MusicItem]> genres;
+	in property <[MusicItem]> artists;
+	in property <[MusicItem]> albums;
+	in property <[MusicItem]> playlists;
+	in property <MusicItem> current;
+	in property <bool> has-music;
+	in property <bool> is-switching;
+	in property <bool> is-scanning;
+	callback play(MusicItem);
+
+	vertical-stretch: 1;
+
+	if root.has-music && root.tab == MusicTab.genres: MusicList {
+		width: 100%;
+		height: 100%;
+		items: root.genres;
+		current: root.current;
+		is-switching: root.is-switching;
+		play(item) => { root.play(item); }
+	}
+
+	if root.has-music && root.tab == MusicTab.artists: MusicList {
+		width: 100%;
+		height: 100%;
+		items: root.artists;
+		current: root.current;
+		is-switching: root.is-switching;
+		play(item) => { root.play(item); }
+	}
+
+	if root.has-music && root.tab == MusicTab.albums: MusicList {
+		width: 100%;
+		height: 100%;
+		items: root.albums;
+		current: root.current;
+		is-switching: root.is-switching;
+		play(item) => { root.play(item); }
+	}
+
+	if root.has-music && root.tab == MusicTab.playlists: MusicList {
+		width: 100%;
+		height: 100%;
+		items: root.playlists;
+		current: root.current;
+		is-switching: root.is-switching;
+		play(item) => { root.play(item); }
+	}
+
+	if !root.has-music || (root.tab == MusicTab.genres && root.genres.length == 0) || (root.tab == MusicTab.artists && root.artists.length == 0) || (root.tab == MusicTab.albums && root.albums.length == 0) || (root.tab == MusicTab.playlists && root.playlists.length == 0): EmptyList {
+		width: 100%;
+		height: 100%;
+		is-scanning: root.is-scanning;
+		text: !root.has-music ? "No music found" : root.tab == MusicTab.playlists ? "Make playlists on the web page" : root.tab == MusicTab.albums ? "No songs have an album tag" : root.tab == MusicTab.artists ? "No artists found" : "No genres found";
+	}
+}
+
+component PlayingBar inherits Rectangle {
+	in property <bool> is-playing;
+	in property <string> song-title;
+	in property <string> song-artist;
+	callback clicked;
+
+	height: 46px;
+	background: bar-touch.pressed ? Theme.pressed : Theme.surface;
+
+	bar-touch := TouchArea {
+		clicked => { root.clicked(); }
+	}
+
+	HorizontalLayout {
+		padding-left: 20px;
+		padding-right: 20px;
+		spacing: 14px;
+
+		VerticalLayout {
+			alignment: center;
+
+			Image {
+				width: 20px;
+				height: 20px;
+				source: root.is-playing ? @image-url("icons/play.svg") : @image-url("icons/pause.svg");
+				colorize: Theme.accent;
+			}
+		}
+
+		Rectangle {
+			horizontal-stretch: 1;
+
+			title := Text {
+				x: 0;
+				width: min(self.preferred-width, max(parent.width * 60%, parent.width - artist.preferred-width - 14px));
+				text: root.song-title;
+				color: Theme.text;
+				font-size: 17px;
+				overflow: elide;
+			}
+
+			artist := Text {
+				x: title.width + 14px;
+				width: parent.width - self.x;
+				text: root.song-artist;
+				color: Theme.muted;
+				font-size: 17px;
+				overflow: elide;
+			}
+		}
+	}
+}
+
 component MusicPage {
 	in property <[MusicItem]> genres;
 	in property <[MusicItem]> artists;
 	in property <[MusicItem]> albums;
+	in property <[MusicItem]> playlists;
+	in property <int> all-music-count;
+	in property <int> favourites-count;
 	in property <MusicItem> current;
 	in property <bool> has-song;
 	in property <bool> is-playing;
@@ -193,55 +307,46 @@ component MusicPage {
 	in property <bool> is-scanning;
 	in-out property <MusicTab> tab;
 	callback play-music(MusicItem);
-	callback rescan;
 	callback open-playing;
 	callback open-settings;
 
-	VerticalLayout {
-		HorizontalLayout {
-			height: 64px;
-			padding: 9px;
-			padding-left: 16px;
-			padding-right: 16px;
-			alignment: space-between;
+	HorizontalLayout {
+		Rectangle {
+			width: 146px;
+			background: Theme.sidebar;
 
-			Rectangle {
-				border-radius: 10px;
-				background: Theme.surface;
+			VerticalLayout {
+				padding: 4px;
 
-				HorizontalLayout {
-					TabButton {
-						text: "Genres";
-						is-active: root.tab == MusicTab.genres;
-						clicked => { root.tab = MusicTab.genres; }
-					}
-
-					TabButton {
-						text: "Artists";
-						is-active: root.tab == MusicTab.artists;
-						clicked => { root.tab = MusicTab.artists; }
-					}
-
-					TabButton {
-						text: "Albums";
-						is-active: root.tab == MusicTab.albums;
-						clicked => { root.tab = MusicTab.albums; }
-					}
-				}
-			}
-
-			HorizontalLayout {
-				spacing: 10px;
-
-				TextButton {
-					text: "Scan";
-					icon: @image-url("icons/scan.svg");
-					is-busy: root.is-scanning;
-					enabled: !root.is-switching;
-					clicked => { root.rescan(); }
+				SideTab {
+					text: "Genres";
+					icon: @image-url("icons/note.svg");
+					is-active: root.tab == MusicTab.genres;
+					clicked => { root.tab = MusicTab.genres; }
 				}
 
-				TextButton {
+				SideTab {
+					text: "Artists";
+					icon: @image-url("icons/person.svg");
+					is-active: root.tab == MusicTab.artists;
+					clicked => { root.tab = MusicTab.artists; }
+				}
+
+				SideTab {
+					text: "Albums";
+					icon: @image-url("icons/disc.svg");
+					is-active: root.tab == MusicTab.albums;
+					clicked => { root.tab = MusicTab.albums; }
+				}
+
+				SideTab {
+					text: "Playlists";
+					icon: @image-url("icons/list.svg");
+					is-active: root.tab == MusicTab.playlists;
+					clicked => { root.tab = MusicTab.playlists; }
+				}
+
+				SideTab {
 					text: "Settings";
 					icon: @image-url("icons/settings.svg");
 					clicked => { root.open-settings(); }
@@ -249,89 +354,52 @@ component MusicPage {
 			}
 		}
 
-		Rectangle {
-			vertical-stretch: 1;
-
-			if root.tab == MusicTab.genres: MusicList {
-				width: 100%;
-				height: 100%;
-				items: root.genres;
-				current: root.current;
-				is-switching: root.is-switching;
-				play(item) => { root.play-music(item); }
-			}
-
-			if root.tab == MusicTab.artists: MusicList {
-				width: 100%;
-				height: 100%;
-				items: root.artists;
-				current: root.current;
-				is-switching: root.is-switching;
-				play(item) => { root.play-music(item); }
-			}
-
-			if root.tab == MusicTab.albums: MusicList {
-				width: 100%;
-				height: 100%;
-				items: root.albums;
-				current: root.current;
-				is-switching: root.is-switching;
-				play(item) => { root.play-music(item); }
-			}
-
-			if root.genres.length == 0 || (root.tab == MusicTab.artists && root.artists.length == 0) || (root.tab == MusicTab.albums && root.albums.length == 0): EmptyList {
-				width: 100%;
-				height: 100%;
-				is-scanning: root.is-scanning;
-				text: root.genres.length == 0 ? "No music found" : root.tab == MusicTab.albums ? "No songs have an album tag" : "No artists found";
-			}
-		}
-
-		if root.has-song: Rectangle {
-			height: 46px;
-			background: bar-touch.pressed ? Theme.pressed : Theme.surface;
-
-			bar-touch := TouchArea {
-				clicked => { root.open-playing(); }
-			}
+		VerticalLayout {
+			horizontal-stretch: 1;
 
 			HorizontalLayout {
-				padding-left: 20px;
-				padding-right: 20px;
-				spacing: 14px;
+				padding: 10px;
+				padding-left: 16px;
+				padding-right: 16px;
+				spacing: 10px;
 
-				VerticalLayout {
-					alignment: center;
-
-					Image {
-						width: 20px;
-						height: 20px;
-						source: root.is-playing ? @image-url("icons/play.svg") : @image-url("icons/pause.svg");
-						colorize: Theme.accent;
-					}
+				Shortcut {
+					text: "All Music";
+					icon: @image-url("icons/library.svg");
+					song-count: root.all-music-count;
+					is-active: root.has-song && root.current.title != "" && root.current.kind == MusicKind.all;
+					is-switching: root.is-switching;
+					clicked => { root.play-music({ kind: MusicKind.all }); }
 				}
 
-				Rectangle {
-					horizontal-stretch: 1;
-
-					title := Text {
-						x: 0;
-						width: min(self.preferred-width, max(parent.width * 60%, parent.width - artist.preferred-width - 14px));
-						text: root.song-title;
-						color: Theme.text;
-						font-size: 17px;
-						overflow: elide;
-					}
-
-					artist := Text {
-						x: title.width + 14px;
-						width: parent.width - self.x;
-						text: root.song-artist;
-						color: Theme.muted;
-						font-size: 17px;
-						overflow: elide;
-					}
+				Shortcut {
+					text: "Favourites";
+					icon: @image-url("icons/heart.svg");
+					song-count: root.favourites-count;
+					is-active: root.has-song && root.current.kind == MusicKind.favourites;
+					is-switching: root.is-switching;
+					clicked => { root.play-music({ kind: MusicKind.favourites }); }
 				}
+			}
+
+			TabList {
+				tab: root.tab;
+				genres: root.genres;
+				artists: root.artists;
+				albums: root.albums;
+				playlists: root.playlists;
+				current: root.current;
+				has-music: root.all-music-count > 0;
+				is-switching: root.is-switching;
+				is-scanning: root.is-scanning;
+				play(item) => { root.play-music(item); }
+			}
+
+			if root.has-song: PlayingBar {
+				is-playing: root.is-playing;
+				song-title: root.song-title;
+				song-artist: root.song-artist;
+				clicked => { root.open-playing(); }
 			}
 		}
 	}
@@ -367,7 +435,7 @@ component PlayingPage {
 	VerticalLayout {
 		Header {
 			title: root.is-airplay ? "AirPlay" : root.collection;
-			back-text: "Back to All Music";
+			back-text: "Back to Music";
 			action-text: root.is-airplay ? "" : "Upcoming";
 			action-icon: @image-url("icons/list.svg");
 			action => { root.open-upcoming(); }
@@ -620,14 +688,17 @@ component SettingsPage {
 	in property <bool> is-switching;
 	in property <string> spinning-dac;
 	in property <bool> shows-status-bar;
+	in property <bool> is-scanning;
+	in property <int> song-count;
 	callback back;
 	callback pick-dac(string);
+	callback rescan;
 	callback toggle-status-bar;
 
 	VerticalLayout {
 		Header {
 			title: "Settings";
-			back-text: "Back to All Music";
+			back-text: "Back to Music";
 			back => { root.back(); }
 		}
 
@@ -660,6 +731,20 @@ component SettingsPage {
 				}
 
 				Text {
+					text: "Music";
+					color: Theme.muted;
+					font-size: 15px;
+				}
+
+				Tile {
+					title: root.is-scanning ? "Scanning for music" : "Scan for music";
+					detail: root.is-scanning ? "" : root.song-count == 1 ? "1 song" : root.song-count + " songs";
+					is-busy: root.is-scanning;
+					enabled: !root.is-switching && !root.is-scanning;
+					clicked => { root.rescan(); }
+				}
+
+				Text {
 					text: "Screen";
 					color: Theme.muted;
 					font-size: 15px;
@@ -679,6 +764,9 @@ export component App inherits Window {
 	in property <[MusicItem]> genres;
 	in property <[MusicItem]> artists;
 	in property <[MusicItem]> albums;
+	in property <[MusicItem]> playlists;
+	in property <int> all-music-count;
+	in property <int> favourites-count;
 	in property <MusicItem> current-music;
 	in-out property <MusicTab> tab: MusicTab.genres;
 	in property <[DacItem]> dacs;
@@ -854,6 +942,9 @@ export component App inherits Window {
 					genres: root.genres;
 					artists: root.artists;
 					albums: root.albums;
+					playlists: root.playlists;
+					all-music-count: root.all-music-count;
+					favourites-count: root.favourites-count;
 					current: root.current-music;
 					tab <=> root.tab;
 					has-song: root.has-song;
@@ -863,7 +954,6 @@ export component App inherits Window {
 					is-switching: root.slow-switch != "";
 					play-music(item) => { root.play-music(item); root.page = Page.playing; }
 					is-scanning: root.is-scanning || root.is-scan-new;
-					rescan => { root.is-scan-new = true; root.rescan(); }
 					open-playing => { root.page = Page.playing; }
 					open-settings => { root.page = Page.settings; }
 				}
@@ -909,6 +999,9 @@ export component App inherits Window {
 					dacs: root.dacs;
 					is-switching: root.slow-switch != "";
 					spinning-dac: root.spinning-dac;
+					is-scanning: root.is-scanning || root.is-scan-new;
+					song-count: root.all-music-count;
+					rescan => { root.is-scan-new = true; root.rescan(); }
 					back => { root.page = Page.music; }
 					pick-dac(id) => {
 						root.switching-to = id;

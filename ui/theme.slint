@@ -1,5 +1,6 @@
 export global Theme {
 	out property <color> background: #121216;
+	out property <color> sidebar: #18181d;
 	out property <color> surface: #222229;
 	out property <color> button: #2e2e38;
 	out property <color> pressed: #3a3a46;
@@ -122,7 +123,6 @@ export component Tile {
 export component TextButton {
 	in property <string> text;
 	in property <image> icon;
-	in property <bool> is-busy;
 	in property <bool> enabled: true;
 	callback clicked;
 
@@ -147,16 +147,11 @@ export component TextButton {
 		VerticalLayout {
 			alignment: center;
 
-			if !root.is-busy: Image {
+			Image {
 				width: 20px;
 				height: 20px;
 				source: root.icon;
 				colorize: Theme.text;
-			}
-
-			if root.is-busy: Spinner {
-				width: 20px;
-				height: 20px;
 			}
 		}
 
@@ -170,32 +165,108 @@ export component TextButton {
 	}
 
 	touch := TouchArea {
-		enabled: root.enabled && !root.is-busy;
+		enabled: root.enabled;
 		clicked => { root.clicked(); }
 	}
 }
 
-export component TabButton {
+export component SideTab {
 	in property <string> text;
+	in property <image> icon;
 	in property <bool> is-active;
 	callback clicked;
 
-	width: 96px;
-	height: 46px;
+	vertical-stretch: 1;
 
 	Rectangle {
+		y: 3px;
+		height: parent.height - 6px;
 		border-radius: 10px;
-		background: touch.pressed ? Theme.pressed : root.is-active ? Theme.accent : transparent;
+		background: touch.pressed ? Theme.pressed : root.is-active ? Theme.button : transparent;
+	}
+
+	Image {
+		x: 14px;
+		width: 22px;
+		height: 22px;
+		source: root.icon;
+		colorize: root.is-active ? Theme.accent : Theme.text;
 	}
 
 	Text {
+		x: 46px;
 		text: root.text;
-		color: root.is-active && !touch.pressed ? Theme.background : Theme.text;
+		color: root.is-active ? Theme.accent : Theme.text;
 		font-size: 17px;
 		font-weight: 600;
 	}
 
 	touch := TouchArea {
+		clicked => { root.clicked(); }
+	}
+}
+
+export component Shortcut {
+	in property <string> text;
+	in property <image> icon;
+	in property <int> song-count;
+	in property <bool> is-active;
+	in property <bool> is-switching;
+	callback clicked;
+
+	property <bool> enabled: root.song-count > 0 && !root.is-switching;
+
+	opacity: root.enabled ? 1 : 0.35;
+	animate opacity { duration: 200ms; }
+
+	height: 60px;
+	min-width: 0px;
+	preferred-width: 0px;
+	horizontal-stretch: 1;
+
+	Rectangle {
+		border-radius: 10px;
+		background: touch.pressed ? Theme.accent.darker(20%) : Theme.accent;
+		border-width: root.is-active ? 3px : 0px;
+		border-color: Theme.text;
+	}
+
+	HorizontalLayout {
+		padding-left: 14px;
+		padding-right: 14px;
+		spacing: 10px;
+
+		VerticalLayout {
+			alignment: center;
+
+			Image {
+				width: 24px;
+				height: 24px;
+				source: root.icon;
+				colorize: Theme.background;
+			}
+		}
+
+		Text {
+			text: root.text;
+			color: Theme.background;
+			font-size: 19px;
+			font-weight: 700;
+			vertical-alignment: center;
+			overflow: elide;
+			horizontal-stretch: 1;
+		}
+
+		Text {
+			text: root.song-count > 0 ? root.song-count : "";
+			color: Theme.background;
+			font-size: 15px;
+			vertical-alignment: center;
+		}
+	}
+
+	touch := TouchArea {
+		enabled: root.enabled;
 		clicked => { root.clicked(); }
 	}
 }

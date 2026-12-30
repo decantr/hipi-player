@@ -149,13 +149,31 @@ fn connectScreen(app: &App, config: &config::Config) {
 
 fn showUpdate(app: &App, update: Update, cover: Option<cover::Pixels>) {
 	match update {
-		Update::Genres(genres) => app.set_genres(buildGroups(&genres)),
+		Update::Genres(groups) => {
+			let countSongs = |selection: Selection| {
+				let group = groups.iter().find(|group| group.selection == selection);
+				group.map_or(0, |group| group.song_count as i32)
+			};
+			app.set_all_music_count(countSongs(Selection::All));
+			app.set_favourites_count(countSongs(Selection::Favourites));
+			let isShortcut = |group: &Group| matches!(group.selection, Selection::All | Selection::Favourites);
+			let genres: Vec<_> = groups.iter().filter(|group| !isShortcut(group)).cloned().collect();
+			app.set_genres(buildGroups(&genres));
+		}
 		Update::Artists(artists) => app.set_artists(buildGroups(&artists)),
 		Update::Albums(albums) => {
 			app.set_albums(ModelRc::new(VecModel::from_iter(albums.iter().map(buildMusicItem))));
 		}
-		// The screen only has Favourites. The web page has the rest
-		Update::Playlists(_) => {}
+		Update::Playlists(playlists) => {
+			let groups: Vec<_> = playlists
+				.into_iter()
+				.map(|playlist| Group {
+					selection: Selection::Playlist(playlist.name),
+					song_count: playlist.song_count,
+				})
+				.collect();
+			app.set_playlists(buildGroups(&groups));
+		}
 		Update::Playing(playing) => {
 			app.set_has_song(!playing.file.is_empty());
 			app.set_is_airplay(playing.is_airplay);
@@ -243,6 +261,7 @@ mod tests {
 	use super::*;
 	use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 	use slint::platform::{update_timers_and_animations, Platform, PointerEventButton, WindowAdapter, WindowEvent};
+	use slint::Model;
 	use std::cell::Cell;
 	use std::rc::Rc;
 	use std::time::Duration;
@@ -364,25 +383,29 @@ mod tests {
 		let build = |kind| {
 			let items = (0..2000).map(move |index| MusicItem {
 				kind,
+				song_count: 1,
 				name: index.to_string().into(),
 				title: index.to_string().into(),
 				..Default::default()
 			});
 			ModelRc::new(VecModel::from_iter(items))
 		};
+		app.set_all_music_count(2000);
 		app.set_genres(build(MusicKind::Genre));
 		app.set_artists(build(MusicKind::Artist));
 		app.set_albums(build(MusicKind::Album));
+		app.set_playlists(build(MusicKind::Playlist));
 		let picked = Rc::new(std::cell::RefCell::new(None));
 		let seen = picked.clone();
 		app.on_play_music(move |item| *seen.borrow_mut() = Some((item.kind, item.name.parse::<u32>().unwrap())));
 
-		for (x, kind) in [
-			(64.0, MusicKind::Genre),
-			(160.0, MusicKind::Artist),
-			(256.0, MusicKind::Album),
+		for (y, kind) in [
+			(60.0, MusicKind::Genre),
+			(126.0, MusicKind::Artist),
+			(192.0, MusicKind::Album),
+			(258.0, MusicKind::Playlist),
 		] {
-			screen.tap(x, 56.0);
+			screen.tap(70.0, y);
 			for _ in 0..5 {
 				screen.drag(200.0, 320.0, 120.0);
 			}
@@ -394,6 +417,74 @@ mod tests {
 			assert!(app.get_page() == Page::Playing);
 			app.set_page(Page::Music);
 		}
+	}
+
+	#[test]
+	fn playsFromTheShortcuts() {
+		let screen = Screen::new();
+		let app = &screen.app;
+		let picked = Rc::new(std::cell::RefCell::new(Vec::new()));
+		let seen = picked.clone();
+		app.on_play_music(move |item| seen.borrow_mut().push(item.kind));
+		let build = |selection, song_count| Group { selection, song_count };
+		let show = |groups| {
+			showUpdate(app, Update::Genres(groups), None);
+			app.set_page(Page::Music);
+		};
+		let (all_music, favourites) = ((250.0, 64.0), (500.0, 64.0));
+
+		show(vec![
+			build(Selection::All, 5),
+			build(Selection::Genre("Jazz".into()), 5),
+		]);
+		assert_eq!(
+			app.get_genres().row_count(),
+			1,
+			"the shortcuts should not be in the list"
+		);
+		screen.tap(favourites.0, favourites.1);
+		assert!(picked.borrow().is_empty(), "there are no favourites to play");
+		screen.tap(all_music.0, all_music.1);
+		show(vec![build(Selection::All, 5), build(Selection::Favourites, 2)]);
+		screen.tap(favourites.0, favourites.1);
+		assert!(*picked.borrow() == [MusicKind::All, MusicKind::Favourites]);
+	}
+
+	#[test]
+	fn doesNotPlayEmptyPlaylists() {
+		let screen = Screen::new();
+		let app = &screen.app;
+		let picked = Rc::new(std::cell::RefCell::new(Vec::new()));
+		let seen = picked.clone();
+		app.on_play_music(move |item| seen.borrow_mut().push(item.name.to_string()));
+		app.set_all_music_count(5);
+		app.set_tab(MusicTab::Playlists);
+		let playlists = [("Empty", 0), ("Party", 2)].map(|(name, song_count)| worker::PlaylistGroup {
+			name: name.into(),
+			song_count,
+			files: Vec::new(),
+		});
+		showUpdate(app, Update::Playlists(playlists.into()), None);
+		screen.tap(250.0, 130.0);
+		assert!(app.get_page() == Page::Music);
+		screen.tap(500.0, 130.0);
+		assert_eq!(*picked.borrow(), ["Party"]);
+	}
+
+	#[test]
+	fn scansFromTheSettings() {
+		let screen = Screen::new();
+		let app = &screen.app;
+		let scans = Rc::new(Cell::new(0));
+		let seen = scans.clone();
+		app.on_rescan(move || seen.set(seen.get() + 1));
+		app.set_page(Page::Settings);
+		app.set_is_scanning(true);
+		screen.tap(300.0, 180.0);
+		assert_eq!(scans.get(), 0, "a scan is already running");
+		app.set_is_scanning(false);
+		screen.tap(300.0, 180.0);
+		assert_eq!(scans.get(), 1);
 	}
 
 	#[test]
@@ -417,14 +508,14 @@ mod tests {
 		screen.wait(Duration::from_secs(1));
 		assert_eq!(*powers.borrow(), [false]);
 
-		tap(570.0, 56.0);
+		tap(70.0, 324.0);
 		assert!(!app.get_is_asleep());
 		assert_eq!(*powers.borrow(), [false, true]);
 		assert!(
 			app.get_page() == Page::Music,
 			"the first touch should only wake the screen"
 		);
-		tap(570.0, 56.0);
+		tap(70.0, 324.0);
 		assert!(app.get_page() == Page::Settings);
 
 		app.set_is_playing(true);
