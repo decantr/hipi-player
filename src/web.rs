@@ -311,10 +311,9 @@ fn selectPlaylist(playlist: &PlaylistGroup) -> Selection {
 pub fn startServer(
 	address: SocketAddr,
 	state: Arc<SharedState>,
-	thumbnails: Thumbnails,
+	thumbnails: Arc<Thumbnails>,
 	requests: Sender<Request>,
 ) -> Result<u16, String> {
-	let thumbnails = Arc::new(thumbnails);
 	let server = Server::http(address).map_err(|error| error.to_string())?;
 	let port = server.server_addr().to_ip().map_or(0, |address| address.port());
 	thread::spawn(move || {
@@ -537,7 +536,7 @@ mod tests {
 		fn new() -> Self {
 			let state = Arc::new(SharedState::new());
 			let (requests, received) = channel();
-			let thumbnails = Thumbnails::new(0, std::path::Path::new("nowhere"));
+			let thumbnails = Arc::new(Thumbnails::new(0, std::path::Path::new("nowhere")));
 			let port = startServer(([127, 0, 0, 1], 0).into(), state.clone(), thumbnails, requests).unwrap();
 			Page { port, state, received }
 		}

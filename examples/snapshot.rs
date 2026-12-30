@@ -88,6 +88,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 			is_current: false,
 		},
 	])));
+	if let Some(cover) = std::env::args().nth(2) {
+		app.set_cover(Image::load_from_path(Path::new(&cover)).map_err(|_| "could not load the cover")?);
+		app.set_has_cover(true);
+	}
 	let songs = [
 		("Night Drive", "Low Pass Filter"),
 		(
@@ -102,6 +106,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 			id: "".into(),
 			title: title.into(),
 			artist: artist.into(),
+			cover: app.get_cover(),
+			has_cover: app.get_has_cover() && !artist.is_empty(),
+			..Default::default()
 		}
 	}))));
 	app.set_clock("17:05".into());
@@ -116,10 +123,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	app.set_is_network_song(true);
 	app.set_elapsed(83);
 	app.set_duration(245);
-	if let Some(cover) = std::env::args().nth(2) {
-		app.set_cover(Image::load_from_path(Path::new(&cover)).map_err(|_| "could not load the cover")?);
-		app.set_has_cover(true);
-	}
 
 	let step = Cell::new(0);
 	let timer = slint::Timer::default();

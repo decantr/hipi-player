@@ -14,8 +14,11 @@ export struct MusicItem {
 
 export struct UpcomingItem {
 	id: string,
+	file: string,
 	title: string,
 	artist: string,
+	cover: image,
+	has-cover: bool,
 }
 
 export struct DacItem {
@@ -736,9 +739,33 @@ component UpcomingPage {
 				background: Theme.surface;
 
 				HorizontalLayout {
-					padding-left: 16px;
+					padding-left: 8px;
 					padding-right: 9px;
 					spacing: 16px;
+
+					VerticalLayout {
+						alignment: center;
+
+						Rectangle {
+							width: 48px;
+							height: 48px;
+							background: Theme.pressed;
+							border-radius: 6px;
+							clip: true;
+
+							if song.has-cover: Image {
+								width: 100%;
+								height: 100%;
+								source: song.cover;
+							}
+
+							if !song.has-cover: Image {
+								width: 24px;
+								source: @image-url("icons/note.svg");
+								colorize: Theme.muted;
+							}
+						}
+					}
 
 					VerticalLayout {
 						alignment: center;
@@ -919,6 +946,10 @@ export component App inherits Window {
 	callback set-screen-power(bool);
 	callback status-bar-changed(bool);
 	callback home-changed(bool);
+	callback load-upcoming-covers;
+
+	changed page => { root.load-upcoming-covers(); }
+	changed upcoming => { root.load-upcoming-covers(); }
 
 	idle-timer := Timer {
 		interval: root.sleep-after;

@@ -20,13 +20,13 @@ use dac::Card;
 use mpd::Output;
 use playlists::FAVOURITES;
 use settings::ScreenSwitch;
-use slint::{ComponentHandle, Image, ModelRc, VecModel};
+use slint::{ComponentHandle, Image, Model, ModelRc, VecModel};
 use std::net::Ipv6Addr;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::thread;
-use thumbnails::Thumbnails;
+use thumbnails::{Subject, Thumbnails};
 use web::SharedState;
 use worker::{Group, Request, Selection, SongSource, Update, Worker};
 
@@ -51,11 +51,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	connectCallbacks(&app, requests.clone());
 	connectScreen(&app, &config);
 
+	let thumbnails = Arc::new(Thumbnails::new(MPD_PORT, &config.data_dir));
+	let songs = connectUpcomingCovers(&app);
+	let cover_app = app.as_weak();
+	let cover_source = thumbnails.clone();
+	thread::spawn(move || {
+		let find = |file: &str| cover_source.find(&Subject::Song { file: file.into() });
+		loadUpcomingCovers(&songs, find, |file, cover| {
+			let _ = cover_app.upgrade_in_event_loop(move |app| showUpcomingCover(&app, &file, cover));
+		});
+	});
+
 	let state = Arc::new(SharedState::new());
 	if let Some(port) = config.web_port {
 		// This also takes IPv4
 		let address = (Ipv6Addr::UNSPECIFIED, port).into();
-		let thumbnails = Thumbnails::new(MPD_PORT, &config.data_dir);
 		if let Err(error) = web::startServer(address, state.clone(), thumbnails, requests.clone()) {
 			eprintln!("!! the web page is off, could not open port {port}: {error}");
 		}
@@ -143,6 +153,53 @@ fn connectCallbacks(app: &App, requests: std::sync::mpsc::Sender<Request>) {
 	});
 }
 
+// Covers load only while the list is open, so that starting music does not wait for them
+fn connectUpcomingCovers(app: &App) -> Receiver<Vec<String>> {
+	let (sender, songs) = channel();
+	let weak_app = app.as_weak();
+	app.on_load_upcoming_covers(move || {
+		let app = weak_app.unwrap();
+		let is_open = app.get_page() == Page::Upcoming;
+		let upcoming = app.get_upcoming();
+		let missing = upcoming.iter().filter(|song| is_open && !song.has_cover);
+		let _ = sender.send(missing.map(|song| song.file.into()).collect());
+	});
+	songs
+}
+
+fn loadUpcomingCovers(
+	songs: &Receiver<Vec<String>>,
+	find: impl Fn(&str) -> Option<Vec<u8>>,
+	show: impl Fn(String, cover::Pixels),
+) {
+	let mut waiting = Vec::new().into_iter();
+	loop {
+		if let Some(newest) = songs.try_iter().last() {
+			waiting = newest.into_iter();
+		}
+		let Some(file) = waiting.next() else {
+			match songs.recv() {
+				Ok(newest) => waiting = newest.into_iter(),
+				Err(_) => return,
+			}
+			continue;
+		};
+		if let Some(cover) = find(&file).and_then(|data| cover::decodeCover(&data)) {
+			show(file, cover);
+		}
+	}
+}
+
+fn showUpcomingCover(app: &App, file: &str, cover: cover::Pixels) {
+	let songs = app.get_upcoming();
+	let cover = Image::from_rgb8(cover);
+	for (row, mut song) in songs.iter().enumerate().filter(|(_, song)| song.file == file) {
+		song.cover = cover.clone();
+		song.has_cover = true;
+		songs.set_row_data(row, song);
+	}
+}
+
 fn connectScreen(app: &App, config: &config::Config) {
 	// The app may have stopped while the screen was asleep
 	setBacklight(Path::new(BACKLIGHTS), true);
@@ -204,9 +261,14 @@ fn showUpdate(app: &App, update: Update, cover: Option<cover::Pixels>) {
 			app.set_duration(playing.duration as i32);
 		}
 		Update::Upcoming(songs) => {
+			let shown = app.get_upcoming();
 			app.set_upcoming(ModelRc::new(VecModel::from_iter(songs.into_iter().map(|song| {
+				let known = shown.iter().find(|item| item.file == song.file).unwrap_or_default();
 				UpcomingItem {
 					id: song.id.into(),
+					file: song.file.into(),
+					cover: known.cover,
+					has_cover: known.has_cover,
 					title: song.title.into(),
 					artist: song.artist.into(),
 				}
@@ -284,7 +346,6 @@ mod tests {
 	use super::*;
 	use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 	use slint::platform::{update_timers_and_animations, Platform, PointerEventButton, WindowAdapter, WindowEvent};
-	use slint::Model;
 	use std::cell::Cell;
 	use std::rc::Rc;
 	use std::time::Duration;
@@ -365,6 +426,7 @@ mod tests {
 			id: index.to_string().into(),
 			title: "Song".into(),
 			artist: "Someone".into(),
+			..Default::default()
 		}))));
 		let picked = Rc::new(std::cell::RefCell::new(String::new()));
 		let seen = picked.clone();
@@ -381,6 +443,68 @@ mod tests {
 		screen.tap(570.0, 120.0);
 		assert_eq!(*picked.borrow(), "0");
 		assert!(app.get_page() == Page::Playing);
+	}
+
+	#[test]
+	fn loadsCoversWhileUpcomingIsOpen() {
+		let screen = Screen::new();
+		let app = &screen.app;
+		let songs = connectUpcomingCovers(app);
+		let readNewest = || {
+			screen.wait(Duration::from_millis(20));
+			songs.try_iter().last()
+		};
+		let show = |files: &[&str]| {
+			let build = |file: &&str| worker::UpcomingSong {
+				id: format!("id {file}"),
+				file: file.to_string(),
+				title: "Song".into(),
+				artist: String::new(),
+				seconds: 1,
+			};
+			showUpdate(app, Update::Upcoming(files.iter().map(build).collect()), None);
+		};
+		let findShown = || -> Vec<bool> { app.get_upcoming().iter().map(|song| song.has_cover).collect() };
+
+		show(&["one", "two", "one"]);
+		assert_eq!(readNewest(), Some(vec![]), "the list is closed");
+		app.set_page(Page::Upcoming);
+		assert_eq!(readNewest(), Some(vec!["one".into(), "two".into(), "one".into()]));
+		let cover = cover::Pixels::new(96, 96);
+		showUpcomingCover(app, "one", cover.clone());
+		showUpcomingCover(app, "gone", cover);
+		assert_eq!(findShown(), [true, false, true]);
+		assert_eq!(readNewest(), None, "a new cover does not start the list again");
+
+		show(&["two", "three", "one"]);
+		assert_eq!(findShown(), [false, false, true]);
+		assert_eq!(readNewest(), Some(vec!["two".into(), "three".into()]));
+		app.set_page(Page::Playing);
+		assert_eq!(readNewest(), Some(vec![]));
+	}
+
+	#[test]
+	fn dropsOldCoverRequests() {
+		let mut data = std::io::Cursor::new(Vec::new());
+		image::RgbImage::new(96, 96)
+			.write_to(&mut data, image::ImageFormat::Png)
+			.unwrap();
+		let (sender, songs) = channel();
+		let sender = std::cell::RefCell::new(Some(sender));
+		let build = |files: &[&str]| files.iter().map(|file| file.to_string()).collect::<Vec<_>>();
+		let send = |files| sender.borrow().as_ref().unwrap().send(build(files)).unwrap();
+		send(&["one", "none", "two", "three"]);
+		let find = |file: &str| {
+			match file {
+				"two" => send(&["four"]),
+				"four" => drop(sender.take()),
+				_ => (),
+			}
+			(file != "none").then(|| data.get_ref().clone())
+		};
+		let shown = std::cell::RefCell::new(Vec::new());
+		loadUpcomingCovers(&songs, find, |file, _| shown.borrow_mut().push(file));
+		assert_eq!(*shown.borrow(), ["one", "two", "four"]);
 	}
 
 	#[test]
