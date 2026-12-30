@@ -748,8 +748,12 @@ impl<P: Fn(Update)> Worker<P> {
 			self.stopAirPlay();
 		}
 		match request {
-			Request::Next | Request::Previous | Request::Search { .. } | Request::ChangePlaylist { .. } => {}
-			Request::Play(_) | Request::PlaySong(_) | Request::PlayFile(_) => self.skip_to = None,
+			Request::Next
+			| Request::Previous
+			| Request::PlaySong(_)
+			| Request::Search { .. }
+			| Request::ChangePlaylist { .. } => {}
+			Request::Play(_) | Request::PlayFile(_) => self.skip_to = None,
 			_ => self.finishSkip()?,
 		}
 		match request {
@@ -759,7 +763,10 @@ impl<P: Fn(Update)> Worker<P> {
 				let _ = reply.send(self.search(&text)?);
 			}
 			Request::PlaySong(id) if self.current.is_some() => {
-				self.startQuietly(|worker| worker.send(&["playid", &id]).map(|_| ()))?;
+				let song = self.send(&["playlistid", &id])?;
+				if let Some(position) = getField(&song, "Pos").and_then(|position| position.parse().ok()) {
+					self.skipTo(position, &song)?;
+				}
 			}
 			Request::TogglePlay if self.playing.is_playing => {
 				self.send(&["pause", "1"])?;
@@ -930,16 +937,20 @@ impl<P: Fn(Update)> Worker<P> {
 		let Some((position, length)) = self.queue_position else {
 			return Ok(());
 		};
-		let was_playing = self.skip_to.is_none() && self.playing.is_playing;
-		self.skipped_at = Instant::now();
-		self.resume_point = None;
 		let start = self.skip_to.unwrap_or(position) as isize;
 		let target = (start + step).rem_euclid(length as isize) as usize;
 		let song = self.send(&["playlistinfo", &target.to_string()])?;
-		self.skip_to = Some(target);
+		self.skipTo(target, &song)
+	}
+
+	fn skipTo(&mut self, position: usize, song: &Fields) -> Result<(), Error> {
+		let was_playing = self.skip_to.is_none() && self.playing.is_playing;
+		self.skipped_at = Instant::now();
+		self.resume_point = None;
+		self.skip_to = Some(position);
 		self.playing = Playing {
 			is_playing: true,
-			..readPlaying(&song, &song, self.selection.as_ref())
+			..readPlaying(song, song, self.selection.as_ref())
 		};
 		let _ = self
 			.fetcher
@@ -2014,14 +2025,24 @@ done
 		) else {
 			unreachable!()
 		};
-		harness.requests.send(Request::PlaySong(songs[2].id.clone())).unwrap();
-		harness.waitForSong("the picked song", |playing| {
-			playing.title == songs[2].title && playing.is_playing
+		for index in [3, 2] {
+			harness
+				.requests
+				.send(Request::PlaySong(songs[index].id.clone()))
+				.unwrap();
+		}
+		for index in [3, 2] {
+			harness.waitForSong("the name of each picked song", |playing| {
+				playing.title == songs[index].title
+			});
+			harness.waitFor(
+				"the songs after it",
+				|update| matches!(update, Update::Upcoming(after) if after.starts_with(&songs[index + 1..])),
+			);
+		}
+		harness.waitForSong("only the last picked song to play", |playing| {
+			playing.title == songs[2].title && playing.is_playing && playing.elapsed >= 1
 		});
-		harness.waitFor(
-			"the songs after it",
-			|update| matches!(update, Update::Upcoming(after) if after[..2] == songs[3..]),
-		);
 
 		harness.requests.send(Request::Play(Selection::All)).unwrap();
 		let Update::Upcoming(songs) = harness.waitFor(
