@@ -288,7 +288,7 @@ component MusicPage {
 		}
 
 		if root.has-song: Rectangle {
-			height: 60px;
+			height: 46px;
 			background: bar-touch.pressed ? Theme.pressed : Theme.surface;
 
 			bar-touch := TouchArea {
@@ -311,21 +311,24 @@ component MusicPage {
 					}
 				}
 
-				VerticalLayout {
-					alignment: center;
+				Rectangle {
 					horizontal-stretch: 1;
 
-					Text {
+					title := Text {
+						x: 0;
+						width: min(self.preferred-width, max(parent.width * 60%, parent.width - artist.preferred-width - 14px));
 						text: root.song-title;
 						color: Theme.text;
 						font-size: 17px;
 						overflow: elide;
 					}
 
-					if root.song-artist != "": Text {
+					artist := Text {
+						x: title.width + 14px;
+						width: parent.width - self.x;
 						text: root.song-artist;
 						color: Theme.muted;
-						font-size: 14px;
+						font-size: 17px;
 						overflow: elide;
 					}
 				}
