@@ -13,7 +13,8 @@ const find = (id) => document.getElementById(id);
 const tabs = [...document.querySelectorAll("[data-tab]")];
 
 let { state, library, upcoming } = JSON.parse(find("start").textContent);
-let tab = "genres";
+const saved_tab = localStorage.getItem("tab");
+let tab = tabs.some((button) => button.dataset.tab === saved_tab) ? saved_tab : "genres";
 let open_name = null;
 let is_adding = false;
 let shown_playlist;
@@ -869,6 +870,7 @@ const searches = [main_search, adding_search];
 for (const button of tabs) {
 	button.addEventListener("click", () => {
 		tab = button.dataset.tab;
+		localStorage.setItem("tab", tab);
 		showResults();
 		find("library").scrollTop = 0;
 	});
