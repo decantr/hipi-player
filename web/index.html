@@ -13,24 +13,53 @@
 	<p id="notice" role="status" hidden></p>
 	<main>
 		<section id="library" aria-label="Music">
-			<div id="shortcuts"></div>
-			<header>
-				<div id="top">
-					<input id="search" type="search" placeholder="Search" aria-label="Search" autocomplete="off" autocorrect="off" enterkeyhint="search">
-					<button type="button" id="open-settings" aria-label="Settings"><i class="icon" data-icon="settings"></i></button>
+			<div id="browse">
+				<div id="shortcuts"></div>
+				<header>
+					<div id="top">
+						<input id="search" type="search" placeholder="Search" aria-label="Search" autocomplete="off" autocorrect="off" enterkeyhint="search">
+						<button type="button" id="open-settings" aria-label="Settings"><i class="icon" data-icon="settings"></i></button>
+					</div>
+					<nav id="tabs">
+						<button type="button" data-tab="genres">Genres</button>
+						<button type="button" data-tab="artists">Artists</button>
+						<button type="button" data-tab="albums">Albums</button>
+						<button type="button" data-tab="playlists">Playlists</button>
+					</nav>
+				</header>
+				<div id="results"></div>
+			</div>
+			<div id="playlist" hidden>
+				<header>
+					<button type="button" id="close-playlist" class="back"><i class="icon" data-icon="back"></i>Playlists</button>
+					<button type="button" id="rename" class="tool" aria-label="Rename playlist"><i class="icon" data-icon="pencil"></i></button>
+					<button type="button" id="delete" class="tool" aria-label="Delete playlist"><i class="icon" data-icon="trash"></i></button>
+				</header>
+				<h1 id="playlist-name"></h1>
+				<p id="playlist-details"></p>
+				<div id="playlist-actions">
+					<button type="button" id="shuffle" class="action primary"><i class="icon" data-icon="shuffle"></i>Shuffle</button>
+					<button type="button" id="play-in-order" class="action"><i class="icon" data-icon="play"></i>Play in order</button>
+					<button type="button" id="add-songs" class="action"><i class="icon" data-icon="plus"></i>Add songs</button>
 				</div>
-				<nav id="tabs">
-					<button type="button" data-tab="genres">Genres</button>
-					<button type="button" data-tab="artists">Artists</button>
-					<button type="button" data-tab="albums">Albums</button>
-					<button type="button" data-tab="playlists">Playlists</button>
-				</nav>
-			</header>
-			<div id="results"></div>
+				<div id="playlist-songs"></div>
+			</div>
+			<div id="adding" hidden>
+				<header>
+					<h1 id="adding-heading"></h1>
+					<button type="button" id="close-adding" class="action primary">Done</button>
+					<input id="adding-search" type="search" placeholder="Search for songs" aria-label="Search for songs to add" autocomplete="off" autocorrect="off" enterkeyhint="search">
+				</header>
+				<div id="adding-results"></div>
+			</div>
+			<div id="message" role="status" hidden>
+				<span id="message-text"></span>
+				<button type="button" id="undo">Undo</button>
+			</div>
 		</section>
 
 		<section id="playing" aria-label="Now playing">
-			<button type="button" id="close"><i class="icon" data-icon="back"></i>Music</button>
+			<button type="button" id="close" class="back"><i class="icon" data-icon="back"></i>Music</button>
 			<div id="cover"><i class="icon" data-icon="note"></i><img id="cover-image" alt="" hidden></div>
 			<p id="collection"></p>
 			<h1 id="title"></h1>
@@ -74,8 +103,27 @@
 			<input id="picker-name" placeholder="Name" aria-label="Name of the new playlist" maxlength="60" autocomplete="off" required>
 			<button>Create</button>
 		</form>
-		<p id="picker-problem" role="alert" hidden></p>
+		<p id="picker-problem" class="problem" role="alert" hidden></p>
 		<button type="button" class="done">Done</button>
+	</dialog>
+	<dialog id="naming" aria-labelledby="naming-heading">
+		<h2 id="naming-heading"></h2>
+		<form id="naming-form">
+			<input id="naming-name" placeholder="Name" aria-label="Name of the playlist" maxlength="60" autocomplete="off" required autofocus>
+			<p id="naming-problem" class="problem" role="alert" hidden></p>
+			<div class="choices">
+				<button type="button" class="done">Cancel</button>
+				<button id="naming-save"></button>
+			</div>
+		</form>
+	</dialog>
+	<dialog id="deleting" aria-labelledby="deleting-heading">
+		<h2 id="deleting-heading" tabindex="-1" autofocus></h2>
+		<p>The songs stay in your music. You can't undo this.</p>
+		<div class="choices">
+			<button type="button" class="done">Cancel</button>
+			<button type="button" id="confirm-delete">Delete</button>
+		</div>
 	</dialog>
 	<dialog id="settings" aria-labelledby="settings-heading">
 		<h2 id="settings-heading" tabindex="-1" autofocus>Settings</h2>

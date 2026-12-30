@@ -2,6 +2,9 @@
 
 const RETRY_DELAY = 1000;
 const SEARCH_DELAY = 250;
+const MESSAGE_TIME = 6000;
+const SCROLL_EDGE = 60;
+const SCROLL_STEP = 8;
 const SHORTCUTS = ["all", "favourites"];
 const SCREEN_SWITCHES = { status_bar: "Status bar", home_screen: "Home screen" };
 
@@ -12,10 +15,13 @@ let state = {};
 let library = { genres: [], artists: [], albums: [], playlists: [] };
 let upcoming = { songs: [] };
 let tab = "genres";
-let found = {};
-let search_text = "";
-let search_state = "";
-let search_timer;
+let open_name = null;
+let is_adding = false;
+let shown_playlist;
+let dragged;
+let removed_song;
+let message_timer;
+let old_name;
 let is_watching = false;
 let picked_song;
 let shown_settings;
@@ -48,9 +54,8 @@ async function update(seen_version) {
 		library = await ask("/api/library");
 		state = new_state;
 		showResults();
-		if (search_text) {
-			searchMusic();
-		}
+		showPlaylist();
+		searches.forEach(runSearch);
 	}
 	if (new_state.upcoming_version !== upcoming.version) {
 		upcoming = await ask("/api/upcoming");
@@ -61,6 +66,7 @@ async function update(seen_version) {
 	if (has_new_selection) {
 		showResults();
 	}
+	showPlaylist();
 	showPlaying();
 	showSettings();
 	showNotice(state.notice || (state.is_scanning ? "Looking for new music…" : ""));
@@ -189,6 +195,19 @@ function buildMusicRow(item) {
 	return row;
 }
 
+function buildPlaylistRow(playlist) {
+	const row = buildRow(playlist, () => openPlaylist(playlist.title));
+	row.append(buildIcon("forward"));
+	return row;
+}
+
+function buildNewRow() {
+	const row = buildRow({ title: "New playlist" }, () => openNaming(null));
+	row.classList.add("new");
+	row.prepend(buildIcon("plus"));
+	return row;
+}
+
 function buildSongRow(song) {
 	const box = document.createElement("div");
 	box.className = "song";
@@ -229,7 +248,7 @@ function buildOutputRow(dac) {
 
 function buildScanRow(song_count) {
 	const title = state.is_scanning ? "Scanning for music" : "Scan for music";
-	const row = buildRow({ title, artist: `${song_count} ${song_count === 1 ? "song" : "songs"}` }, () => send("rescan"));
+	const row = buildRow({ title, artist: countSongs(song_count) }, () => send("rescan"));
 	row.disabled = state.is_scanning;
 	if (state.is_scanning) {
 		row.append(buildSpinner());
@@ -269,11 +288,10 @@ function showSettings() {
 }
 
 function buildPickerRow(playlist) {
-	const has_song = playlist.files.includes(picked_song.file);
-	const count = playlist.files.length;
-	const row = buildRow({ title: playlist.title, artist: `${count} ${count === 1 ? "song" : "songs"}` }, () => {
+	const has_song = hasSong(playlist, picked_song);
+	const row = buildRow({ title: playlist.title, artist: countSongs(playlist.songs.length) }, () => {
 		row.disabled = true;
-		changePlaylist(playlist.title, has_song ? "remove" : "add");
+		pickPlaylist(playlist.title, has_song ? "remove" : "add");
 	});
 	row.ariaPressed = String(has_song);
 	row.prepend(buildIcon("list"));
@@ -300,7 +318,7 @@ function openPicker(song) {
 	find("picker").showModal();
 }
 
-async function changePlaylist(name, change) {
+async function pickPlaylist(name, change) {
 	try {
 		await ask("/api/playlist", { name, file: picked_song.file, change });
 		showProblem("");
@@ -327,9 +345,9 @@ function buildMessage(text) {
 	return message;
 }
 
-function buildSearchMessage() {
-	if (search_state !== "searching") {
-		return search_state === "failed" ? [buildMessage("Could not search the music")] : [];
+function buildSearchMessage(search) {
+	if (search.state !== "searching") {
+		return search.state === "failed" ? [buildMessage("Could not search the music")] : [];
 	}
 	const message = buildMessage("Searching…");
 	message.className = "searching";
@@ -347,67 +365,383 @@ function buildSection(name, rows) {
 	return rows.length ? [heading, ...rows] : [];
 }
 
-function buildMatches() {
+function buildMatches({ found }) {
 	const matches = [
-		...buildSection("Playlists", (found.playlists || []).map(buildMusicRow)),
+		...buildSection("Playlists", (found.playlists || []).map(buildPlaylistRow)),
 		...buildSection("Artists", (found.artists || []).map(buildMusicRow)),
 		...buildSection("Albums", (found.albums || []).map(buildMusicRow)),
 		...buildSection("Genres", (found.genres || []).map(buildMusicRow)),
 		...buildSection("Songs", (found.songs || []).map(buildSongRow)),
 	];
-	if (found.is_similar) {
-		matches.unshift(buildMessage(`Nothing matches “${search_text}”. These are similar`));
-	}
-	if (found.has_more) {
-		matches.push(buildMessage(`Only the best ${found.songs.length} songs are here. Type more to find others`));
-	}
-	return [...matches, ...buildSearchMessage()];
+	return addSearchMessages(main_search, matches);
 }
 
-function listTab() {
-	return library[tab].filter((item) => !isShortcut(item));
+function addSearchMessages(search, rows) {
+	const { text, found } = search;
+	const before = found.is_similar && rows.length ? [buildMessage(`Nothing matches “${text}”. These are similar`)] : [];
+	const after = found.has_more ? [buildMessage(`Only the best ${found.songs.length} songs are here. Type more to find others`)] : [];
+	const messages = [...before, ...rows, ...after, ...buildSearchMessage(search)];
+	return messages.length || !text ? messages : [buildMessage("Nothing found")];
+}
+
+function buildTab() {
+	if (tab === "playlists") {
+		return [buildNewRow(), ...library.playlists.map(buildPlaylistRow)];
+	}
+	const rows = library[tab].filter((item) => !isShortcut(item)).map(buildMusicRow);
+	return rows.length ? rows : [buildMessage("No music found")];
 }
 
 function showResults() {
 	for (const button of tabs) {
 		button.ariaCurrent = String(button.dataset.tab === tab);
 	}
-	find("tabs").hidden = Boolean(search_text);
+	find("tabs").hidden = Boolean(main_search.text);
 	find("shortcuts").replaceChildren(...library.genres.filter(isShortcut).map(buildMusicRow));
-	const rows = search_text ? buildMatches() : listTab().map(buildMusicRow);
-	const tab_text = tab === "playlists" ? "No playlists yet. Tap + on a song to make one" : "No music found";
-	const empty_text = search_text ? "Nothing found" : tab_text;
-	find("results").replaceChildren(...(rows.length ? rows : [buildMessage(empty_text)]));
+	find("results").replaceChildren(...(main_search.text ? buildMatches(main_search) : buildTab()));
 }
 
-async function searchMusic() {
-	const text = search_text;
-	let new_found = {};
+function countSongs(count) {
+	return `${count} ${count === 1 ? "song" : "songs"}`;
+}
+
+function describeLength(seconds) {
+	const minutes = Math.round(seconds / 60);
+	return minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
+}
+
+function hasSong(playlist, song) {
+	return playlist.songs.some((other) => other.file === song.file);
+}
+
+function findOpenPlaylist() {
+	return library.playlists.find((playlist) => playlist.title === open_name);
+}
+
+function openPlaylist(name) {
+	open_name = name;
+	hideMessage();
+	showPlaylist();
+	find("library").scrollTop = 0;
+}
+
+function closePlaylist() {
+	open_name = null;
+	is_adding = false;
+	hideMessage();
+	showPlaylist();
+	find("library").scrollTop = 0;
+}
+
+function showPlaylist() {
+	const playlist = findOpenPlaylist();
+	if (!playlist) {
+		open_name = null;
+		is_adding = false;
+	}
+	find("browse").hidden = Boolean(playlist);
+	find("playlist").hidden = !playlist || is_adding;
+	find("adding").hidden = !is_adding;
+	const playing_file = state.is_airplay ? "" : state.file;
+	const new_playlist = [playlist, playing_file, is_adding];
+	// New rows would end a drag that is in progress
+	if (!playlist || dragged || isSame(new_playlist, shown_playlist)) {
+		return;
+	}
+	shown_playlist = structuredClone(new_playlist);
+	if (is_adding) {
+		showAdding();
+		return;
+	}
+	const is_favourites = playlist.selection.kind === "favourites";
+	const seconds = playlist.songs.reduce((sum, song) => sum + song.seconds, 0);
+	setText("playlist-name", playlist.title);
+	setText("playlist-details", playlist.songs.length ? `${countSongs(playlist.songs.length)}, ${describeLength(seconds)}` : "");
+	find("rename").hidden = is_favourites;
+	find("delete").hidden = is_favourites;
+	find("shuffle").disabled = !playlist.song_count;
+	find("play-in-order").disabled = !playlist.song_count;
+	const rows = playlist.songs.map((song) => buildListedRow(playlist, song, playing_file));
+	find("playlist-songs").replaceChildren(...(rows.length ? rows : [buildMessage("No songs yet")]));
+}
+
+function buildListedRow(playlist, song, playing_file) {
+	const box = document.createElement("div");
+	box.className = "listed";
+	box.dataset.file = song.file;
+	const detail = song.is_available ? song.artist : "Not connected";
+	const row = buildRow({ title: song.title, artist: detail }, () => startMusic("play_in_order", { selection: playlist.selection, file: song.file }));
+	row.disabled = !song.is_available;
+	row.classList.toggle("current", song.file === playing_file);
+	const time = document.createElement("small");
+	time.textContent = formatTime(song.seconds);
+	row.append(time);
+	const handle = buildIconButton("handle", "handle", `Move ${song.title}. Use the up and down arrow keys`);
+	handle.addEventListener("pointerdown", (event) => startDrag(event, box));
+	handle.addEventListener("keydown", (event) => moveWithKeys(event, box));
+	const remove = buildIconButton("remove", "cross", `Remove ${song.title}`);
+	remove.addEventListener("click", () => removeSong(song));
+	box.append(row, handle, remove);
+	return box;
+}
+
+function buildIconButton(name, icon, label) {
+	const button = document.createElement("button");
+	button.type = "button";
+	button.className = name;
+	button.ariaLabel = label;
+	button.append(buildIcon(icon));
+	return button;
+}
+
+async function changePlaylist(name, change, details) {
+	try {
+		return await ask("/api/playlist", { name, change, ...details });
+	} finally {
+		await update().catch(console.warn);
+	}
+}
+
+async function changeOpenPlaylist(change, details) {
+	try {
+		await changePlaylist(open_name, change, details);
+		return true;
+	} catch (error) {
+		showMessage(error.message);
+		return false;
+	}
+}
+
+function showMessage(text, song) {
+	removed_song = song;
+	setText("message-text", text);
+	find("undo").hidden = !song;
+	find("message").hidden = false;
+	clearTimeout(message_timer);
+	message_timer = setTimeout(hideMessage, MESSAGE_TIME);
+}
+
+function hideMessage() {
+	clearTimeout(message_timer);
+	find("message").hidden = true;
+}
+
+async function removeSong(song) {
+	const name = open_name;
+	if (await changeOpenPlaylist("remove", { file: song.file }) && open_name === name) {
+		showMessage(`Removed ${song.title}`, song);
+	}
+}
+
+function startDrag(event, box) {
+	if (event.button || dragged) {
+		return;
+	}
+	event.preventDefault();
+	const handle = event.currentTarget;
+	handle.setPointerCapture(event.pointerId);
+	const start = box.getBoundingClientRect().top;
+	dragged = { box, y: event.clientY, grab: event.clientY - start, old_place: findPlace(box) };
+	box.classList.add("dragged");
+	const follow = (move) => {
+		dragged.y = move.clientY;
+	};
+	const stop = (end) => {
+		handle.removeEventListener("pointermove", follow);
+		handle.removeEventListener("pointerup", stop);
+		handle.removeEventListener("pointercancel", stop);
+		endDrag(end.type === "pointerup");
+	};
+	handle.addEventListener("pointermove", follow);
+	handle.addEventListener("pointerup", stop);
+	handle.addEventListener("pointercancel", stop);
+	requestAnimationFrame(drag);
+}
+
+function drag() {
+	if (!dragged) {
+		return;
+	}
+	const list = find("library");
+	const edges = list.getBoundingClientRect();
+	if (dragged.y < edges.top + SCROLL_EDGE) {
+		list.scrollTop -= SCROLL_STEP;
+	} else if (dragged.y > edges.bottom - SCROLL_EDGE) {
+		list.scrollTop += SCROLL_STEP;
+	}
+	placeDragged();
+	requestAnimationFrame(drag);
+}
+
+function placeDragged() {
+	const { box, y, grab } = dragged;
+	const top = y - grab;
+	box.style.translate = "";
+	const findMiddle = (other) => {
+		const place = other.getBoundingClientRect();
+		return place.top + place.height / 2;
+	};
+	// The dragged row stays in the page, because moving it would end the drag
+	while (box.nextElementSibling && top + box.offsetHeight > findMiddle(box.nextElementSibling)) {
+		box.before(box.nextElementSibling);
+	}
+	while (box.previousElementSibling && top < findMiddle(box.previousElementSibling)) {
+		box.after(box.previousElementSibling);
+	}
+	box.style.translate = `0 ${top - box.getBoundingClientRect().top}px`;
+}
+
+function endDrag(is_done) {
+	if (is_done) {
+		placeDragged();
+	}
+	const { box, old_place } = dragged;
+	const place = findPlace(box);
+	dragged = undefined;
+	box.classList.remove("dragged");
+	box.style.translate = "";
+	if (is_done && place !== old_place) {
+		moveSong(box.dataset.file, place);
+	} else {
+		redrawPlaylist();
+	}
+}
+
+function findPlace(box) {
+	return [...box.parentElement.children].indexOf(box);
+}
+
+function redrawPlaylist() {
+	shown_playlist = undefined;
+	showPlaylist();
+}
+
+async function moveSong(file, position) {
+	await changeOpenPlaylist("move", { file, position });
+	redrawPlaylist();
+}
+
+async function moveWithKeys(event, box) {
+	const step = { ArrowUp: -1, ArrowDown: 1 }[event.key];
+	const position = findPlace(box) + step;
+	if (!step || position < 0 || position >= box.parentElement.children.length) {
+		return;
+	}
+	event.preventDefault();
+	const { file } = box.dataset;
+	await moveSong(file, position);
+	const moved = [...find("playlist-songs").children].find((other) => other.dataset.file === file);
+	moved?.querySelector(".handle").focus();
+}
+
+function openNaming(name) {
+	old_name = name;
+	setText("naming-heading", name ? "Rename playlist" : "New playlist");
+	setText("naming-save", name ? "Rename" : "Create");
+	setText("naming-problem", "");
+	find("naming-problem").hidden = true;
+	find("naming-name").value = name || "";
+	find("naming").showModal();
+	find("naming-name").select();
+}
+
+async function saveName() {
+	const name = find("naming-name").value.trim();
+	try {
+		const { name: new_name } = old_name
+			? await ask("/api/playlist", { name: old_name, change: "rename", new_name: name })
+			: await ask("/api/playlist", { name, change: "create" });
+		await update().catch(console.warn);
+		find("naming").close();
+		openPlaylist(new_name);
+	} catch (error) {
+		setText("naming-problem", error.message);
+		find("naming-problem").hidden = false;
+	}
+}
+
+async function deleteOpenPlaylist() {
+	find("deleting").close();
+	if (await changeOpenPlaylist("delete")) {
+		closePlaylist();
+	}
+}
+
+function buildAddingRow(playlist, song) {
+	const has_song = hasSong(playlist, song);
+	const row = buildRow(song, () => {
+		row.disabled = true;
+		changeOpenPlaylist(has_song ? "remove" : "add", { file: song.file }).then(showAdding);
+	});
+	row.ariaPressed = String(has_song);
+	row.append(buildIcon(has_song ? "check" : "plus"));
+	return row;
+}
+
+function showAdding() {
+	const playlist = findOpenPlaylist();
+	if (!playlist || !is_adding) {
+		return;
+	}
+	setText("adding-heading", `Add to ${playlist.title}`);
+	const rows = (adding_search.found.songs || []).map((song) => buildAddingRow(playlist, song));
+	find("adding-results").replaceChildren(...addSearchMessages(adding_search, rows));
+}
+
+function setAdding(is_on) {
+	is_adding = is_on;
+	hideMessage();
+	clearSearch(adding_search);
+	showPlaylist();
+	find("library").scrollTop = 0;
+	if (is_on) {
+		find("adding-search").focus();
+	}
+}
+
+function connectSearch(input, show) {
+	const search = { input, show, text: "", state: "", found: {}, timer: undefined };
+	input.addEventListener("input", () => {
+		search.text = input.value.trim();
+		search.found = {};
+		search.state = search.text ? "searching" : "";
+		clearTimeout(search.timer);
+		search.timer = setTimeout(runSearch, SEARCH_DELAY, search);
+		show();
+		find("library").scrollTop = 0;
+	});
+	return search;
+}
+
+function clearSearch(search) {
+	clearTimeout(search.timer);
+	Object.assign(search, { text: "", state: "", found: {} });
+	search.input.value = "";
+}
+
+async function runSearch(search) {
+	const { text } = search;
+	if (!text) {
+		return;
+	}
+	let found = {};
 	let new_state = "";
 	try {
-		new_found = await ask("/api/search", { text });
+		found = await ask("/api/search", { text });
 	} catch (error) {
 		console.warn(error);
 		new_state = "failed";
 	}
-	if (text === search_text) {
-		found = new_found;
-		search_state = new_state;
-		showResults();
+	if (text === search.text) {
+		search.found = found;
+		search.state = new_state;
+		search.show();
 	}
 }
 
-find("search").addEventListener("input", (event) => {
-	search_text = event.target.value.trim();
-	found = {};
-	search_state = search_text ? "searching" : "";
-	clearTimeout(search_timer);
-	if (search_text) {
-		search_timer = setTimeout(searchMusic, SEARCH_DELAY);
-	}
-	showResults();
-	find("library").scrollTop = 0;
-});
+const main_search = connectSearch(find("search"), showResults);
+const adding_search = connectSearch(find("adding-search"), showAdding);
+const searches = [main_search, adding_search];
 
 for (const button of tabs) {
 	button.addEventListener("click", () => {
@@ -426,6 +760,25 @@ for (const icon of document.querySelectorAll("[data-icon]")) {
 }
 
 find("add").addEventListener("click", () => openPicker(state));
+find("close-playlist").addEventListener("click", closePlaylist);
+find("rename").addEventListener("click", () => openNaming(open_name));
+find("delete").addEventListener("click", () => {
+	setText("deleting-heading", `Delete ${open_name}?`);
+	find("deleting").showModal();
+});
+find("confirm-delete").addEventListener("click", deleteOpenPlaylist);
+find("shuffle").addEventListener("click", () => startMusic("play", { selection: findOpenPlaylist().selection }));
+find("play-in-order").addEventListener("click", () => startMusic("play_in_order", { selection: findOpenPlaylist().selection }));
+find("add-songs").addEventListener("click", () => setAdding(true));
+find("close-adding").addEventListener("click", () => setAdding(false));
+find("undo").addEventListener("click", () => {
+	hideMessage();
+	changeOpenPlaylist("restore", { file: removed_song.file });
+});
+find("naming-form").addEventListener("submit", (event) => {
+	event.preventDefault();
+	saveName();
+});
 for (const dialog of document.querySelectorAll("dialog")) {
 	dialog.querySelector(".done").addEventListener("click", () => dialog.close());
 	dialog.addEventListener("click", (event) => {
@@ -441,7 +794,7 @@ find("switches").replaceChildren(...Object.entries(SCREEN_SWITCHES).map(buildSwi
 find("open-settings").addEventListener("click", () => find("settings").showModal());
 find("picker-form").addEventListener("submit", (event) => {
 	event.preventDefault();
-	changePlaylist(find("picker-name").value.trim(), "create");
+	pickPlaylist(find("picker-name").value.trim(), "create");
 });
 find("favourite").addEventListener("click", () => send("toggle_favourite", { file: state.file }));
 find("open").addEventListener("click", () => document.body.classList.add("shows-playing"));

@@ -2,7 +2,10 @@ use crate::airplay::AirPlay;
 use crate::config::{Config, Dac, Source};
 use crate::dac::{chooseCard, listCards, setLevel, Card, Fader, DEFAULT_LEVEL};
 use crate::mpd::{getField, musicDir, quote, stateFile, Error, Fields, Output, Server};
-use crate::playlists::{cleanName, loadPlaylists, savePlaylist, sortPlaylists, Playlist, SavedSong, FAVOURITES};
+use crate::playlists::{
+	cleanName, deletePlaylist, loadPlaylists, renamePlaylist, savePlaylist, sortPlaylists, Playlist, SavedSong,
+	FAVOURITES,
+};
 use crate::search::{Index, Query};
 use crate::settings::{readSetting, saveSetting, ScreenSwitch};
 use crate::sources::{linkSources, listAvailable};
@@ -61,7 +64,16 @@ impl Selection {
 pub struct PlaylistGroup {
 	pub name: String,
 	pub song_count: u32,
-	pub files: Vec<String>,
+	pub songs: Vec<ListedSong>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ListedSong {
+	pub file: String,
+	pub title: String,
+	pub artist: String,
+	pub seconds: u32,
+	pub is_available: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -130,18 +142,32 @@ pub struct SourceStatus {
 	pub is_available: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(tag = "change", rename_all = "snake_case")]
 pub enum PlaylistChange {
-	Create,
-	Add,
-	Remove,
+	Create { file: Option<String> },
+	Add { file: String },
+	Remove { file: String },
+	Restore { file: String },
+	Move { file: String, position: usize },
+	Rename { new_name: String },
+	Delete,
+}
+
+enum Order<'a> {
+	Shuffled,
+	ShuffledAfter(&'a str),
+	Listed(Option<&'a str>),
 }
 
 pub enum Request {
 	Play(Selection),
 	PlaySong(String),
 	PlayFile(String),
+	PlayInOrder {
+		selection: Selection,
+		file: Option<String>,
+	},
 	Search {
 		text: String,
 		allows_typos: bool,
@@ -149,9 +175,8 @@ pub enum Request {
 	},
 	ChangePlaylist {
 		name: String,
-		file: String,
 		change: PlaylistChange,
-		reply: Sender<Result<(), String>>,
+		reply: Sender<Result<String, String>>,
 	},
 	TogglePlay,
 	ToggleFavourite,
@@ -210,6 +235,7 @@ pub struct Worker<P: Fn(Update)> {
 	library: Option<Library>,
 	song_index: Option<Index<FoundSong>>,
 	playlists: Vec<Playlist>,
+	last_removed: Option<(String, usize, SavedSong)>,
 	needs_cover: bool,
 	queue_position: Option<(usize, usize)>,
 	skip_to: Option<usize>,
@@ -253,6 +279,7 @@ impl<P: Fn(Update)> Worker<P> {
 			library: None,
 			song_index: None,
 			playlists,
+			last_removed: None,
 			needs_cover: false,
 			queue_position: None,
 			skip_to: None,
@@ -756,6 +783,7 @@ impl<P: Fn(Update)> Worker<P> {
 			Request::Play(_)
 				| Request::PlaySong(_)
 				| Request::PlayFile(_)
+				| Request::PlayInOrder { .. }
 				| Request::TogglePlay
 				| Request::Next
 				| Request::Previous
@@ -770,12 +798,17 @@ impl<P: Fn(Update)> Worker<P> {
 			| Request::Search { .. }
 			| Request::ChangePlaylist { .. }
 			| Request::SetScreenSwitch(..) => {}
-			Request::Play(_) | Request::PlayFile(_) => self.skip_to = None,
+			Request::Play(_) | Request::PlayFile(_) | Request::PlayInOrder { .. } => self.skip_to = None,
 			_ => self.finishSkip()?,
 		}
 		match request {
-			Request::Play(selection) => self.startQuietly(|worker| worker.play(selection, None))?,
-			Request::PlayFile(file) => self.startQuietly(|worker| worker.play(Selection::All, Some(&file)))?,
+			Request::Play(selection) => self.startQuietly(|worker| worker.play(selection, Order::Shuffled))?,
+			Request::PlayFile(file) => {
+				self.startQuietly(|worker| worker.play(Selection::All, Order::ShuffledAfter(&file)))?
+			}
+			Request::PlayInOrder { selection, file } => {
+				self.startQuietly(|worker| worker.play(selection, Order::Listed(file.as_deref())))?
+			}
 			Request::Search {
 				text,
 				allows_typos,
@@ -820,13 +853,8 @@ impl<P: Fn(Update)> Worker<P> {
 			}
 			Request::Rescan => self.startUpdate()?,
 			Request::ToggleFavourite => self.toggleFavourite()?,
-			Request::ChangePlaylist {
-				name,
-				file,
-				change,
-				reply,
-			} => {
-				let _ = reply.send(self.changePlaylist(&name, &file, change));
+			Request::ChangePlaylist { name, change, reply } => {
+				let _ = reply.send(self.changePlaylist(&name, change));
 			}
 			Request::PlaySong(_)
 			| Request::TogglePlay
@@ -852,26 +880,95 @@ impl<P: Fn(Update)> Worker<P> {
 		self.keepPlaylist(favourites)
 	}
 
-	fn changePlaylist(&mut self, name: &str, file: &str, change: PlaylistChange) -> Result<(), String> {
-		let name = cleanName(name).ok_or("Type a name for the playlist")?;
-		if change == PlaylistChange::Create {
-			let isTaken = |other: &str| other.to_lowercase() == name.to_lowercase();
-			let names = self.playlists.iter().map(|playlist| playlist.name.as_str());
-			if let Some(taken) = names.chain([FAVOURITES]).find(|other| isTaken(other)) {
-				return Err(format!("There is already a playlist called {taken}"));
+	fn changePlaylist(&mut self, name: &str, change: PlaylistChange) -> Result<String, String> {
+		let explain = |error: Error| error.to_string();
+		if let PlaylistChange::Create { file } = change {
+			let mut playlist = Playlist::new(&self.chooseName(name, None)?);
+			if let Some(file) = file {
+				playlist.songs.push(self.findSongToAdd(&file)?);
+			}
+			let name = playlist.name.clone();
+			self.keepPlaylist(playlist).map_err(explain)?;
+			return Ok(name);
+		}
+		if self.findPlaylist(name).is_none() && name != FAVOURITES {
+			return Err(format!("The playlist {name} is not there any more"));
+		}
+		let mut playlist = self.openPlaylist(name);
+		let findPlace = |playlist: &Playlist, file: &str| {
+			let place = playlist.songs.iter().position(|song| song.file == file);
+			place.ok_or(format!("This song is not in {name}"))
+		};
+		match change {
+			PlaylistChange::Create { .. } => {}
+			PlaylistChange::Add { file } => {
+				if playlist.has(&file) {
+					return Err(format!("This song is already in {name}"));
+				}
+				playlist.songs.push(self.findSongToAdd(&file)?);
+			}
+			PlaylistChange::Remove { file } => {
+				let place = findPlace(&playlist, &file)?;
+				let song = playlist.songs.remove(place);
+				self.last_removed = Some((name.to_string(), place, song));
+			}
+			PlaylistChange::Restore { file } => {
+				let isSame = |removed: &mut (String, usize, SavedSong)| removed.0 == name && removed.2.file == file;
+				let removed = self.last_removed.take_if(isSame);
+				let (_, place, song) = removed.ok_or("It is too late to undo this")?;
+				if !playlist.has(&file) {
+					playlist.songs.insert(place.min(playlist.songs.len()), song);
+				}
+			}
+			PlaylistChange::Move { file, position } => {
+				let place = findPlace(&playlist, &file)?;
+				let song = playlist.songs.remove(place);
+				playlist.songs.insert(position.min(playlist.songs.len()), song);
+			}
+			PlaylistChange::Rename { .. } | PlaylistChange::Delete if name == FAVOURITES => {
+				return Err("Favourites cannot be renamed or deleted".into());
+			}
+			PlaylistChange::Rename { new_name } => return self.renamePlaylist(name, &new_name),
+			PlaylistChange::Delete => {
+				deletePlaylist(&playlistDir(&self.config.data_dir), name)
+					.map_err(|error| format!("Could not delete the playlist: {error}"))?;
+				self.playlists.retain(|other| other.name != name);
+				self.publishPlaylists();
+				return Ok(name.to_string());
 			}
 		}
-		let mut playlist = self.openPlaylist(&name);
-		match (change, playlist.has(file)) {
-			(PlaylistChange::Remove, true) => playlist.songs.retain(|song| song.file != file),
-			(PlaylistChange::Remove, false) => return Err(format!("This song is not in {name}")),
-			(_, true) => return Err(format!("This song is already in {name}")),
-			(_, false) => {
-				let song = self.findSong(file).map_err(|error| error.to_string())?;
-				playlist.songs.push(song.ok_or("This song is not there any more")?);
-			}
+		self.keepPlaylist(playlist).map_err(explain)?;
+		Ok(name.to_string())
+	}
+
+	fn renamePlaylist(&mut self, name: &str, new_name: &str) -> Result<String, String> {
+		let new_name = self.chooseName(new_name, Some(name))?;
+		renamePlaylist(&playlistDir(&self.config.data_dir), name, &new_name)
+			.map_err(|error| format!("Could not rename the playlist: {error}"))?;
+		for playlist in self.playlists.iter_mut().filter(|playlist| playlist.name == name) {
+			playlist.name = new_name.clone();
 		}
-		self.keepPlaylist(playlist).map_err(|error| error.to_string())
+		sortPlaylists(&mut self.playlists);
+		if self.selection == Some(Selection::Playlist(name.to_string())) {
+			self.selection = Some(Selection::Playlist(new_name.clone()));
+		}
+		self.publishPlaylists();
+		Ok(new_name)
+	}
+
+	fn chooseName(&self, text: &str, old_name: Option<&str>) -> Result<String, String> {
+		let name = cleanName(text).ok_or("Type a name for the playlist")?;
+		let names = self.playlists.iter().map(|playlist| playlist.name.as_str());
+		let mut others = names.chain([FAVOURITES]).filter(|other| Some(*other) != old_name);
+		match others.find(|other| other.to_lowercase() == name.to_lowercase()) {
+			Some(taken) => Err(format!("There is already a playlist called {taken}")),
+			None => Ok(name),
+		}
+	}
+
+	fn findSongToAdd(&mut self, file: &str) -> Result<SavedSong, String> {
+		let song = self.findSong(file).map_err(|error| error.to_string())?;
+		song.ok_or("This song is not there any more".into())
 	}
 
 	fn findPlaylist(&self, name: &str) -> Option<&Playlist> {
@@ -896,9 +993,8 @@ impl<P: Fn(Update)> Worker<P> {
 		self.storePlaylist(playlist)?;
 		if is_favourites {
 			self.publishGenres();
-		} else {
-			self.publishPlaylists();
 		}
+		self.publishPlaylists();
 		self.publishPlaying()
 	}
 
@@ -934,9 +1030,28 @@ impl<P: Fn(Update)> Worker<P> {
 	}
 
 	fn listPlaylistSongs(&self, name: &str) -> Vec<String> {
-		let isAvailable = |file: &String| self.available.iter().any(|source| isInSource(file, source));
 		let songs = self.findPlaylist(name).into_iter().flat_map(|playlist| &playlist.songs);
-		songs.map(|song| song.file.clone()).filter(isAvailable).collect()
+		let available = songs.filter(|song| self.isAvailable(&song.file));
+		available.map(|song| song.file.clone()).collect()
+	}
+
+	fn isAvailable(&self, file: &str) -> bool {
+		self.available.iter().any(|source| isInSource(file, source))
+	}
+
+	fn listSong(&self, song: &SavedSong) -> ListedSong {
+		let file_name = Path::new(&song.file).file_stem().unwrap_or_default().to_string_lossy();
+		ListedSong {
+			file: song.file.clone(),
+			title: if song.title.is_empty() {
+				file_name.into()
+			} else {
+				song.title.clone()
+			},
+			artist: song.artist.clone(),
+			seconds: song.seconds,
+			is_available: self.isAvailable(&song.file),
+		}
 	}
 
 	fn publishGenres(&self) {
@@ -951,11 +1066,15 @@ impl<P: Fn(Update)> Worker<P> {
 	}
 
 	fn publishPlaylists(&self) {
-		let playlists = self.playlists.iter().filter(|playlist| playlist.name != FAVOURITES);
-		let groups = playlists.map(|playlist| PlaylistGroup {
-			name: playlist.name.clone(),
+		let mut playlists = self.playlists.clone();
+		if self.findPlaylist(FAVOURITES).is_none() {
+			playlists.push(Playlist::new(FAVOURITES));
+			sortPlaylists(&mut playlists);
+		}
+		let groups = playlists.into_iter().map(|playlist| PlaylistGroup {
 			song_count: self.listPlaylistSongs(&playlist.name).len() as u32,
-			files: playlist.songs.iter().map(|song| song.file.clone()).collect(),
+			songs: playlist.songs.iter().map(|song| self.listSong(song)).collect(),
+			name: playlist.name,
 		});
 		(self.publish)(Update::Playlists(groups.collect()));
 	}
@@ -1002,7 +1121,7 @@ impl<P: Fn(Update)> Worker<P> {
 		self.startQuietly(|worker| worker.send(&["play", &position.to_string()]).map(|_| ()))
 	}
 
-	fn play(&mut self, selection: Selection, first: Option<&str>) -> Result<(), Error> {
+	fn play(&mut self, selection: Selection, order: Order) -> Result<(), Error> {
 		if self.current.is_none() {
 			return Ok(());
 		}
@@ -1035,16 +1154,20 @@ impl<P: Fn(Update)> Worker<P> {
 		self.send(&["random", "0"])?;
 		self.send(&["repeat", "1"])?;
 		// Shuffling the queue, not MPD's random mode, keeps Previous in order
-		if !matches!(selection, Selection::Album { .. }) {
+		if !matches!(selection, Selection::Album { .. }) && !matches!(order, Order::Listed(_)) {
 			self.send(&["shuffle"])?;
 		}
-		if let Some(file) = first {
+		let mut position = "0".to_string();
+		if let Order::ShuffledAfter(file) | Order::Listed(Some(file)) = order {
 			let song = self.send(&["playlistfind", &format!("(file == {})", quote(file))])?;
-			if let Some(id) = getField(&song, "Id") {
-				self.send(&["moveid", id, "0"])?;
+			if let (Some(id), Some(place)) = (getField(&song, "Id"), getField(&song, "Pos")) {
+				match order {
+					Order::Listed(_) => position = place.to_string(),
+					_ => self.send(&["moveid", id, "0"]).map(|_| ())?,
+				}
 			}
 		}
-		self.send(&["play", "0"])?;
+		self.send(&["play", &position])?;
 		self.selection = Some(selection);
 		Ok(())
 	}
@@ -1928,6 +2051,10 @@ done
 			]
 		);
 
+		harness.waitFor(
+			"Favourites before it has songs",
+			|update| matches!(update, Update::Playlists(playlists) if playlists[0].name == FAVOURITES),
+		);
 		let Update::Artists(artists) = harness.waitFor("artists", |update| matches!(update, Update::Artists(_))) else {
 			unreachable!()
 		};
@@ -2024,46 +2151,130 @@ done
 		});
 		harness.waitForSong("an empty heart", |playing| !playing.is_favourite);
 
-		let change = |name: &str, file: &str, change| {
+		let change = |name: &str, change| {
 			let (reply, result) = channel();
-			let (name, file) = (name.to_string(), file.to_string());
-			let request = Request::ChangePlaylist {
-				name,
-				file,
-				change,
-				reply,
-			};
-			harness.requests.send(request).unwrap();
+			let name = name.to_string();
+			harness
+				.requests
+				.send(Request::ChangePlaylist { name, change, reply })
+				.unwrap();
 			result.recv_timeout(Duration::from_secs(5)).unwrap()
 		};
-		use PlaylistChange::{Add, Create, Remove};
-		let song = found[0].file.as_str();
+		use PlaylistChange::{Add, Create, Delete, Move, Remove, Rename, Restore};
+		let song = found[0].file.clone();
 		let others = search("sines tone");
-		let other = &others.iter().find(|other| other.file != song).unwrap().file;
-		let expectFiles = |files: &[&str]| {
+		let mut others = others
+			.iter()
+			.map(|other| other.file.clone())
+			.filter(|file| *file != song);
+		let (second, third) = (others.next().unwrap(), others.next().unwrap());
+		let expectFiles = |name: &str, files: &[&String]| {
+			harness.waitFor("the songs of the playlist", |update| {
+				let Update::Playlists(playlists) = update else {
+					return false;
+				};
+				let playlist = playlists.iter().find(|playlist| playlist.name == name);
+				playlist.is_some_and(|playlist| playlist.songs.iter().map(|song| &song.file).eq(files.iter().copied()))
+			});
+			let saved = loadPlaylists(&folder.join("data/playlists"));
+			let saved = saved.iter().find(|playlist| playlist.name == name).unwrap();
+			assert!(saved.songs.iter().map(|song| &song.file).eq(files.iter().copied()));
+		};
+		let add = |file: &str| Add { file: file.into() };
+		let remove = |file: &str| Remove { file: file.into() };
+		let restore = |file: &str| Restore { file: file.into() };
+		let moveTo = |file: &str, position| Move {
+			file: file.into(),
+			position,
+		};
+		let rename = |name: &str| Rename { new_name: name.into() };
+		let create = || Create {
+			file: Some(song.clone()),
+		};
+		assert_eq!(change("AC/DC", create()).unwrap(), "AC-DC");
+		change("AC-DC", add(&second)).unwrap();
+		change("AC-DC", add(&third)).unwrap();
+		expectFiles("AC-DC", &[&song, &second, &third]);
+		change("AC-DC", remove(&second)).unwrap();
+		expectFiles("AC-DC", &[&song, &third]);
+		for (name, wrong, problem) in [
+			("ac-dc", create(), "already a playlist"),
+			("favourites", create(), "already a playlist"),
+			(" ", create(), "Type a name"),
+			("AC-DC", add(&third), "already in"),
+			("AC-DC", add("USB/gone.mp3"), "not there"),
+			("AC-DC", remove(&second), "not in"),
+			("AC-DC", moveTo(&second, 0), "not in"),
+			("AC-DC", restore(&third), "too late"),
+			("Favourites", restore(&second), "too late"),
+			("AC-DC", rename("favourites"), "already a playlist"),
+			("AC-DC", rename(" "), "Type a name"),
+			("Favourites", rename("Other"), "cannot be"),
+			("Favourites", Delete, "cannot be"),
+			("gone", add(&song), "gone is not there"),
+			("../dac", Delete, "not there"),
+		] {
+			let label = format!("{name} {wrong:?}");
+			assert!(change(name, wrong).unwrap_err().contains(problem), "{label}");
+		}
+		change("AC-DC", restore(&second)).unwrap();
+		expectFiles("AC-DC", &[&song, &second, &third]);
+		assert!(change("AC-DC", restore(&second)).unwrap_err().contains("too late"));
+		change("AC-DC", moveTo(&song, 1)).unwrap();
+		expectFiles("AC-DC", &[&second, &song, &third]);
+		change("AC-DC", moveTo(&second, 99)).unwrap();
+		expectFiles("AC-DC", &[&song, &third, &second]);
+
+		assert_eq!(change("Empty", Create { file: None }).unwrap(), "Empty");
+		expectFiles("Empty", &[]);
+		change("Empty", Delete).unwrap();
+		harness.waitFor("the playlist to go", |update| {
+			let Update::Playlists(playlists) = update else {
+				return false;
+			};
+			playlists
+				.iter()
+				.map(|playlist| playlist.name.as_str())
+				.eq(["AC-DC", FAVOURITES])
+		});
+		assert!(!folder.join("data/playlists/Empty.m3u").exists());
+
+		let list = Selection::Playlist("AC-DC".into());
+		let playInOrder = |file: Option<&String>| {
+			let request = Request::PlayInOrder {
+				selection: list.clone(),
+				file: file.cloned(),
+			};
+			harness.requests.send(request).unwrap();
+		};
+		let expectNext = |file: &String, next: &[&String]| {
+			harness.waitForSong("a song of the playlist", |playing| {
+				playing.file == *file && playing.selection.as_ref() == Some(&list) && playing.is_playing
+			});
+			let titles: Vec<_> = next
+				.iter()
+				.map(|file| {
+					search("sines")
+						.into_iter()
+						.find(|song| song.file == **file)
+						.unwrap()
+						.title
+				})
+				.collect();
 			harness.waitFor(
-				"the songs of the playlist",
-				|update| matches!(update, Update::Playlists(playlists) if playlists[0].name == "AC-DC" && playlists[0].files == files),
+				"the songs after it",
+				|update| matches!(update, Update::Upcoming(songs) if songs.iter().map(|song| &song.title).eq(titles.iter())),
 			);
 		};
-		change("AC/DC", song, Create).unwrap();
-		change("AC-DC", other, Add).unwrap();
-		expectFiles(&[song, other]);
-		change("AC-DC", song, Remove).unwrap();
-		expectFiles(&[other]);
-		for (name, file, wrong, problem) in [
-			("ac-dc", song, Create, "already a playlist"),
-			("favourites", song, Create, "already a playlist"),
-			(" ", song, Create, "Type a name"),
-			("AC-DC", other, Add, "already in"),
-			("AC-DC", "USB/gone.mp3", Add, "not there"),
-			("AC-DC", song, Remove, "not in"),
-		] {
-			assert!(
-				change(name, file, wrong).unwrap_err().contains(problem),
-				"{name} {wrong:?}"
-			);
-		}
+		playInOrder(None);
+		expectNext(&song, &[&third, &second]);
+		playInOrder(Some(&third));
+		expectNext(&third, &[&second, &song]);
+		assert_eq!(change("AC-DC", rename("ac-dc")).unwrap(), "ac-dc");
+		harness.waitForSong("the new name", |playing| {
+			playing.selection == Some(Selection::Playlist("ac-dc".into()))
+		});
+		change("ac-dc", rename("AC-DC")).unwrap();
 		let party = Selection::Playlist("AC-DC".into());
 		harness
 			.requests

@@ -17,6 +17,7 @@ mod worker;
 use backlight::setBacklight;
 use dac::Card;
 use mpd::Output;
+use playlists::FAVOURITES;
 use settings::ScreenSwitch;
 use slint::{ComponentHandle, Image, ModelRc, VecModel};
 use std::net::Ipv6Addr;
@@ -173,6 +174,7 @@ fn showUpdate(app: &App, update: Update, cover: Option<cover::Pixels>) {
 		Update::Playlists(playlists) => {
 			let groups: Vec<_> = playlists
 				.into_iter()
+				.filter(|playlist| playlist.name != FAVOURITES)
 				.map(|playlist| Group {
 					selection: Selection::Playlist(playlist.name),
 					song_count: playlist.song_count,
@@ -501,11 +503,12 @@ mod tests {
 		app.on_play_music(move |item| seen.borrow_mut().push(item.name.to_string()));
 		app.set_all_music_count(5);
 		app.set_tab(MusicTab::Playlists);
-		let playlists = [("Empty", 0), ("Party", 2)].map(|(name, song_count)| worker::PlaylistGroup {
-			name: name.into(),
-			song_count,
-			files: Vec::new(),
-		});
+		let playlists =
+			[("Empty", 0), ("Favourites", 3), ("Party", 2)].map(|(name, song_count)| worker::PlaylistGroup {
+				name: name.into(),
+				song_count,
+				songs: Vec::new(),
+			});
 		showUpdate(app, Update::Playlists(playlists.into()), None);
 		screen.tap(250.0, 130.0);
 		assert!(app.get_page() == Page::Music);

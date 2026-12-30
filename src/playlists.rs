@@ -1,5 +1,5 @@
 use crate::settings::saveSetting;
-use std::fs;
+use std::fs::{self, File};
 use std::io;
 use std::path::Path;
 
@@ -67,6 +67,19 @@ pub fn sortPlaylists(playlists: &mut [Playlist]) {
 pub fn savePlaylist(folder: &Path, playlist: &Playlist) -> io::Result<()> {
 	fs::create_dir_all(folder)?;
 	saveSetting(folder, &format!("{}.m3u", playlist.name), &formatSongs(&playlist.songs))
+}
+
+pub fn renamePlaylist(folder: &Path, name: &str, new_name: &str) -> io::Result<()> {
+	fs::rename(
+		folder.join(format!("{name}.m3u")),
+		folder.join(format!("{new_name}.m3u")),
+	)?;
+	File::open(folder)?.sync_all()
+}
+
+pub fn deletePlaylist(folder: &Path, name: &str) -> io::Result<()> {
+	fs::remove_file(folder.join(format!("{name}.m3u")))?;
+	File::open(folder)?.sync_all()
 }
 
 // The name is also the name of the file
@@ -156,7 +169,11 @@ mod tests {
 		};
 		savePlaylist(&folder, &playlist).unwrap();
 		savePlaylist(&folder, &Playlist::new("another")).unwrap();
-		assert_eq!(loadPlaylists(&folder), [Playlist::new("another"), playlist]);
+		assert_eq!(loadPlaylists(&folder), [Playlist::new("another"), playlist.clone()]);
+		renamePlaylist(&folder, "another", "Another").unwrap();
+		assert_eq!(loadPlaylists(&folder), [Playlist::new("Another"), playlist.clone()]);
+		deletePlaylist(&folder, "Another").unwrap();
+		assert_eq!(loadPlaylists(&folder), [playlist]);
 		fs::remove_dir_all(&folder).unwrap();
 	}
 

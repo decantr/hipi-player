@@ -124,6 +124,8 @@ main {
 }
 
 #search,
+#adding-search,
+#naming-name,
 #picker-name {
 	font: inherit;
 	width: 100%;
@@ -155,19 +157,23 @@ main {
 }
 
 #results h2,
+#adding-results h2,
 #upcoming h2 {
 	font-size: 15px;
 	color: var(--muted);
 	margin: 16px 0 8px;
 }
 
-#results > p {
+#results > p,
+#adding-results > p,
+#playlist-songs > p {
 	color: var(--muted);
 	padding: 32px 0;
 	text-align: center;
 }
 
-#results > .searching {
+#results > .searching,
+#adding-results > .searching {
 	display: flex;
 	align-items: center;
 	justify-content: center;
@@ -263,7 +269,7 @@ main {
 	padding: 12px 24px calc(24px + env(safe-area-inset-bottom));
 }
 
-#close {
+.back {
 	display: flex;
 	align-items: center;
 	gap: 8px;
@@ -505,7 +511,7 @@ dialog .row:last-child {
 	margin-bottom: 0;
 }
 
-dialog .row .icon {
+.row .icon {
 	width: 24px;
 	height: 24px;
 }
@@ -514,7 +520,7 @@ dialog .row .icon:first-child {
 	color: var(--muted);
 }
 
-dialog .row[aria-pressed="true"] :is(strong, .icon:last-child) {
+:is(dialog, #adding) .row[aria-pressed="true"] :is(strong, .icon:last-child) {
 	color: var(--accent);
 }
 
@@ -551,12 +557,15 @@ dialog .row[aria-pressed="true"] :is(strong, .icon:last-child) {
 	color: var(--muted);
 }
 
+#naming-name,
 #picker-name {
 	background: var(--background);
 	box-shadow: inset 0 0 0 1px var(--pressed);
 }
 
-#picker form button {
+#picker form button,
+#naming-save,
+#confirm-delete {
 	background: var(--accent);
 	color: var(--background);
 }
@@ -567,6 +576,7 @@ dialog .row[aria-pressed="true"] :is(strong, .icon:last-child) {
 }
 
 #picker form button,
+.choices button,
 .done {
 	height: 48px;
 	padding: 0 16px;
@@ -579,9 +589,231 @@ dialog .row[aria-pressed="true"] :is(strong, .icon:last-child) {
 	margin-top: 16px;
 }
 
-#picker-problem {
+.problem {
 	color: var(--accent);
 	margin-top: 12px;
+}
+
+.choices {
+	display: grid;
+	grid-template-columns: 1fr 1fr;
+	gap: 8px;
+	margin-top: 16px;
+}
+
+.choices .done {
+	margin: 0;
+}
+
+#naming-form,
+#deleting p {
+	margin-top: 12px;
+}
+
+#deleting p {
+	color: var(--muted);
+}
+
+.row.new {
+	background: none;
+	box-shadow: inset 0 0 0 2px var(--pressed);
+}
+
+.row.new:active {
+	background: var(--pressed);
+}
+
+.row > .icon:last-child:not(:first-child) {
+	margin-right: -4px;
+}
+
+#playlist header {
+	display: flex;
+	gap: 8px;
+}
+
+#close-playlist {
+	margin-right: auto;
+}
+
+.tool {
+	flex: none;
+	width: 48px;
+	height: 48px;
+	display: grid;
+	place-items: center;
+	background: var(--button);
+	border-radius: 10px;
+}
+
+.tool .icon,
+.action .icon {
+	width: 24px;
+	height: 24px;
+}
+
+#playlist h1 {
+	font-size: 24px;
+	line-height: 1.25;
+	overflow-wrap: anywhere;
+}
+
+#playlist-details {
+	color: var(--muted);
+}
+
+#playlist-actions {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+	margin: 12px 0;
+}
+
+.action {
+	flex: 1 0 auto;
+	min-width: calc(50% - 4px);
+	height: 48px;
+	padding: 0 12px;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	gap: 8px;
+	background: var(--button);
+	border-radius: 10px;
+	font-weight: 600;
+}
+
+.action.primary {
+	background: var(--accent);
+	color: var(--background);
+}
+
+.action:disabled {
+	opacity: 0.5;
+	cursor: default;
+}
+
+.action:active,
+.tool:active {
+	background: var(--pressed);
+}
+
+.action.primary:active {
+	color: var(--text);
+}
+
+.listed {
+	position: relative;
+	display: flex;
+	gap: 8px;
+	margin-bottom: 8px;
+}
+
+.listed .row {
+	margin: 0;
+	padding-left: 48px;
+	flex: 1;
+	min-width: 0;
+}
+
+.listed .handle {
+	position: absolute;
+	inset: 0 auto 0 0;
+	width: 48px;
+	display: grid;
+	place-items: center;
+	color: var(--muted);
+	cursor: grab;
+	touch-action: none;
+}
+
+.listed .remove {
+	flex: none;
+	width: 48px;
+	display: grid;
+	place-items: center;
+	background: var(--surface);
+	color: var(--muted);
+	border-radius: 10px;
+}
+
+.listed .remove:active {
+	background: var(--pressed);
+}
+
+.listed .handle .icon {
+	width: 28px;
+	height: 28px;
+}
+
+.listed .remove .icon {
+	width: 16px;
+	height: 16px;
+}
+
+.listed.dragged {
+	z-index: 2;
+	cursor: grabbing;
+}
+
+.listed.dragged .row {
+	background: var(--pressed);
+	box-shadow: 0 0 0 2px var(--accent), 0 10px 24px rgb(0 0 0 / 60%);
+}
+
+.listed.dragged .handle {
+	color: var(--accent);
+}
+
+#adding header {
+	grid-template-columns: 1fr auto;
+	align-items: center;
+}
+
+#adding h1 {
+	font-size: 20px;
+	line-height: 1.25;
+	overflow-wrap: anywhere;
+}
+
+#adding-search {
+	grid-column: 1 / -1;
+}
+
+#adding .action {
+	min-width: 0;
+	padding: 0 16px;
+}
+
+#message {
+	position: sticky;
+	bottom: 0;
+	z-index: 3;
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	min-height: 60px;
+	padding: 6px 6px 6px 16px;
+	background: var(--text);
+	color: var(--background);
+	border-radius: 10px;
+	box-shadow: 0 6px 20px rgb(0 0 0 / 60%);
+}
+
+#message-text {
+	min-width: 0;
+	overflow-wrap: anywhere;
+}
+
+#undo {
+	flex: none;
+	height: 48px;
+	padding: 0 16px;
+	background: var(--background);
+	color: var(--accent);
+	border-radius: 8px;
+	font-weight: 600;
 }
 
 @media (max-width: 799px) {
@@ -596,6 +828,10 @@ dialog .row[aria-pressed="true"] :is(strong, .icon:last-child) {
 }
 
 @media (min-width: 800px) {
+	#playlist-actions .action {
+		min-width: 0;
+	}
+
 	#playing {
 		display: block;
 		flex: 0 0 min(420px, 45%);

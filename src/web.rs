@@ -1,4 +1,5 @@
 use crate::dac::Card;
+use crate::playlists::FAVOURITES;
 use crate::search::{Index, Query};
 use crate::settings::ScreenSwitch;
 use crate::worker::{
@@ -23,13 +24,19 @@ const HTML: &str = "text/html; charset=utf-8";
 const CSS: &str = "text/css; charset=utf-8";
 const SCRIPT: &str = "text/javascript; charset=utf-8";
 const SVG: &str = "image/svg+xml";
-const FILES: [(&str, &str, &str); 19] = [
+const FILES: [(&str, &str, &str); 25] = [
 	("/", HTML, include_str!("../web/index.html")),
 	("/style.css", CSS, include_str!("../web/style.css")),
 	("/app.js", SCRIPT, include_str!("../web/app.js")),
 	("/icons/back.svg", SVG, include_str!("../ui/icons/back.svg")),
 	("/icons/check.svg", SVG, include_str!("../ui/icons/check.svg")),
 	("/icons/list.svg", SVG, include_str!("../ui/icons/list.svg")),
+	("/icons/cross.svg", SVG, include_str!("../ui/icons/cross.svg")),
+	("/icons/forward.svg", SVG, include_str!("../ui/icons/forward.svg")),
+	("/icons/handle.svg", SVG, include_str!("../ui/icons/handle.svg")),
+	("/icons/pencil.svg", SVG, include_str!("../ui/icons/pencil.svg")),
+	("/icons/shuffle.svg", SVG, include_str!("../ui/icons/shuffle.svg")),
+	("/icons/trash.svg", SVG, include_str!("../ui/icons/trash.svg")),
 	("/icons/heart.svg", SVG, include_str!("../ui/icons/heart.svg")),
 	(
 		"/icons/heart-outline.svg",
@@ -56,6 +63,7 @@ type Reply = Response<Cursor<Vec<u8>>>;
 enum Command {
 	Play { selection: Selection },
 	PlayFile { file: String },
+	PlayInOrder { selection: Selection, file: Option<String> },
 	PlaySong { id: String },
 	ToggleFavourite { file: String },
 	TogglePlay,
@@ -75,7 +83,7 @@ struct Search {
 #[derive(Deserialize)]
 struct SongChange {
 	name: String,
-	file: String,
+	#[serde(flatten)]
 	change: PlaylistChange,
 }
 
@@ -227,7 +235,7 @@ impl SharedState {
 		let playlists = state.playlists.iter();
 		[
 			findItems(
-				playlists.map(|playlist| (Selection::Playlist(playlist.name.clone()), Some(playlist.song_count))),
+				playlists.map(|playlist| (selectPlaylist(playlist), Some(playlist.song_count))),
 				query,
 			),
 			findItems(state.artists.iter().map(readGroup), query),
@@ -286,10 +294,17 @@ fn describeItem(selection: &Selection, song_count: Option<u32>) -> Value {
 }
 
 fn describePlaylist(playlist: &PlaylistGroup) -> Value {
-	let selection = Selection::Playlist(playlist.name.clone());
-	let mut item = describeItem(&selection, Some(playlist.song_count));
-	item["files"] = json!(playlist.files);
+	let mut item = describeItem(&selectPlaylist(playlist), Some(playlist.song_count));
+	item["songs"] = json!(playlist.songs);
 	item
+}
+
+fn selectPlaylist(playlist: &PlaylistGroup) -> Selection {
+	if playlist.name == FAVOURITES {
+		Selection::Favourites
+	} else {
+		Selection::Playlist(playlist.name.clone())
+	}
 }
 
 pub fn startServer(address: SocketAddr, state: Arc<SharedState>, requests: Sender<Request>) -> Result<u16, String> {
@@ -366,6 +381,7 @@ fn runCommand(command: Command, state: &SharedState, requests: &Sender<Request>)
 	let request = match command {
 		Command::Play { selection } => Request::Play(selection),
 		Command::PlayFile { file } => Request::PlayFile(file),
+		Command::PlayInOrder { selection, file } => Request::PlayInOrder { selection, file },
 		Command::PlaySong { id } => Request::PlaySong(id),
 		// The song may have changed since the page last looked
 		Command::ToggleFavourite { file } if file != state.lock().playing.file => return replyStatus(409),
@@ -419,12 +435,11 @@ fn changePlaylist(change: SongChange, requests: &Sender<Request>) -> Reply {
 	let (reply_to, result) = channel();
 	let _ = requests.send(Request::ChangePlaylist {
 		name: change.name,
-		file: change.file,
 		change: change.change,
 		reply: reply_to,
 	});
 	match result.recv_timeout(REPLY_TIMEOUT) {
-		Ok(Ok(())) => replyStatus(204),
+		Ok(Ok(name)) => replyJson(&json!({ "name": name })),
 		Ok(Err(problem)) => reply(problem.into_bytes(), "text/plain; charset=utf-8", "no-store").with_status_code(409),
 		Err(_) => replyStatus(503),
 	}
@@ -463,7 +478,7 @@ fn reply(data: Vec<u8>, kind: &str, cache: &str) -> Reply {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::worker::{FoundSong, FoundSongs};
+	use crate::worker::{FoundSong, FoundSongs, ListedSong};
 	use std::io::Write;
 	use std::net::TcpStream;
 	use std::sync::mpsc::Receiver;
@@ -712,5 +727,75 @@ mod tests {
 		let genres = search("all", &[]).0["genres"].clone();
 		assert_eq!(genres.as_array().unwrap().len(), 1);
 		assert_eq!(genres[0]["title"], "All Sorts");
+	}
+
+	#[test]
+	fn listsAndChangesPlaylists() {
+		let page = Page::new();
+		let song = ListedSong {
+			file: "USB/one.mp3".into(),
+			title: "One".into(),
+			artist: "Someone".into(),
+			seconds: 90,
+			is_available: false,
+		};
+		page.state.record(&Update::Playlists(vec![
+			PlaylistGroup {
+				name: FAVOURITES.into(),
+				song_count: 0,
+				songs: vec![song],
+			},
+			PlaylistGroup {
+				name: "Party".into(),
+				song_count: 0,
+				songs: Vec::new(),
+			},
+		]));
+		let library: Value = serde_json::from_str(&page.get("/api/library").1).unwrap();
+		let playlists = &library["playlists"];
+		assert_eq!(playlists[0]["selection"], json!({"kind": "favourites"}));
+		assert_eq!(playlists[1]["selection"], json!({"kind": "playlist", "value": "Party"}));
+		assert_eq!(playlists[0]["songs"][0]["seconds"], 90);
+		assert_eq!(playlists[0]["songs"][0]["is_available"], false);
+
+		let file = || "USB/one.mp3".to_string();
+		for (body, wanted) in [
+			(json!({"change": "create"}), PlaylistChange::Create { file: None }),
+			(
+				json!({"change": "create", "file": file()}),
+				PlaylistChange::Create { file: Some(file()) },
+			),
+			(
+				json!({"change": "move", "file": file(), "position": 2}),
+				PlaylistChange::Move {
+					file: file(),
+					position: 2,
+				},
+			),
+			(json!({"change": "delete"}), PlaylistChange::Delete),
+		] {
+			let mut body = body;
+			body["name"] = json!("Party");
+			let answer = thread::scope(|scope| {
+				let port = page.port;
+				let body = body.to_string();
+				let start = "POST /api/playlist HTTP/1.1\r\nContent-Type: application/json";
+				let answer = scope.spawn(move || ask(port, start, &body));
+				let Request::ChangePlaylist { name, change, reply } = page.received.recv().unwrap() else {
+					unreachable!()
+				};
+				assert_eq!((name.as_str(), change), ("Party", wanted));
+				reply.send(Ok("New".into())).unwrap();
+				answer.join().unwrap()
+			});
+			assert_eq!(answer, (200, json!({"name": "New"}).to_string()));
+		}
+
+		let play = json!({"command": "play_in_order", "selection": playlists[1]["selection"]});
+		assert_eq!(page.post("/api/command", &play.to_string()).0, 204);
+		assert!(matches!(
+			page.received.recv().unwrap(),
+			Request::PlayInOrder { file: None, .. }
+		));
 	}
 }
