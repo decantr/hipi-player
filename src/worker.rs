@@ -3,6 +3,7 @@ use crate::config::{Config, Dac, Source};
 use crate::dac::{chooseCard, listCards, setLevel, Card, Fader, DEFAULT_LEVEL};
 use crate::mpd::{getField, musicDir, quote, stateFile, Error, Fields, Output, Server};
 use crate::playlists::{cleanName, loadPlaylists, savePlaylist, sortPlaylists, Playlist, SavedSong, FAVOURITES};
+use crate::search::{Index, Query};
 use crate::settings::{readSetting, saveSetting, ScreenSwitch};
 use crate::sources::{linkSources, listAvailable};
 use crate::tailscale;
@@ -28,6 +29,7 @@ const NETWORK_SCAN_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const MAX_RESUME_TRIES: u32 = 10;
 const UPCOMING_LIMIT: usize = 50;
 const SEARCH_LIMIT: usize = 50;
+const INDEX_STEP: usize = if cfg!(test) { 2 } else { 1000 };
 const AIRPLAY_RETRY: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -80,6 +82,12 @@ pub struct FoundSong {
 	pub file: String,
 	pub title: String,
 	pub artist: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct FoundSongs {
+	pub songs: Vec<FoundSong>,
+	pub has_more: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -136,7 +144,8 @@ pub enum Request {
 	PlayFile(String),
 	Search {
 		text: String,
-		reply: Sender<Vec<FoundSong>>,
+		allows_typos: bool,
+		reply: Sender<FoundSongs>,
 	},
 	ChangePlaylist {
 		name: String,
@@ -199,6 +208,7 @@ pub struct Worker<P: Fn(Update)> {
 	is_updating: bool,
 	last_scan: Instant,
 	library: Option<Library>,
+	song_index: Option<Index<FoundSong>>,
 	playlists: Vec<Playlist>,
 	needs_cover: bool,
 	queue_position: Option<(usize, usize)>,
@@ -241,6 +251,7 @@ impl<P: Fn(Update)> Worker<P> {
 			is_updating: false,
 			last_scan: Instant::now(),
 			library: None,
+			song_index: None,
 			playlists,
 			needs_cover: false,
 			queue_position: None,
@@ -765,8 +776,12 @@ impl<P: Fn(Update)> Worker<P> {
 		match request {
 			Request::Play(selection) => self.startQuietly(|worker| worker.play(selection, None))?,
 			Request::PlayFile(file) => self.startQuietly(|worker| worker.play(Selection::All, Some(&file)))?,
-			Request::Search { text, reply } => {
-				let _ = reply.send(self.search(&text)?);
+			Request::Search {
+				text,
+				allows_typos,
+				reply,
+			} => {
+				let _ = reply.send(self.search(&Query::new(&text, allows_typos))?);
 			}
 			Request::PlaySong(id) if self.current.is_some() => {
 				let song = self.send(&["playlistid", &id])?;
@@ -1034,19 +1049,34 @@ impl<P: Fn(Update)> Worker<P> {
 		Ok(())
 	}
 
-	fn search(&mut self, text: &str) -> Result<Vec<FoundSong>, Error> {
-		let words: Vec<_> = text
-			.split_whitespace()
-			.map(|word| format!("(any contains {})", quote(word)))
-			.collect();
-		let filter = match words.as_slice() {
-			[] => return Ok(Vec::new()),
-			[word] => word.clone(),
-			words => format!("({})", words.join(" AND ")),
+	fn search(&mut self, query: &Query) -> Result<FoundSongs, Error> {
+		let index = match self.song_index.take() {
+			Some(index) => index,
+			None => self.loadSongIndex()?,
 		};
-		let filter = self.availableFilter(Some(filter)).unwrap_or_default();
-		let songs = self.send(&["search", &filter, "window", &format!("0:{SEARCH_LIMIT}")])?;
-		Ok(readFoundSongs(&songs))
+		let mut songs = index.find(query);
+		self.song_index = Some(index);
+		let has_more = songs.len() > SEARCH_LIMIT;
+		songs.truncate(SEARCH_LIMIT);
+		Ok(FoundSongs { songs, has_more })
+	}
+
+	fn loadSongIndex(&mut self) -> Result<Index<FoundSong>, Error> {
+		let mut songs = Vec::new();
+		for source in self.available.clone() {
+			let filter = format!("(base {})", quote(&source));
+			// MPD closes the connection when one answer is too large
+			for start in (0..).step_by(INDEX_STEP) {
+				let window = format!("{start}:{}", start + INDEX_STEP);
+				let found = readFoundSongs(&self.send(&["find", &filter, "window", &window])?);
+				let is_last = found.len() < INDEX_STEP;
+				songs.extend(found);
+				if is_last {
+					break;
+				}
+			}
+		}
+		Ok(Index::new(songs))
 	}
 
 	fn addMatches(&mut self, tag: &str, value: &str) -> Result<(), Error> {
@@ -1153,6 +1183,7 @@ impl<P: Fn(Update)> Worker<P> {
 	}
 
 	fn loadLibrary(&mut self) -> Result<(), Error> {
+		self.song_index = None;
 		let filter = self.availableFilter(None);
 		let query = |start: &[&'static str], end: &[&'static str]| {
 			let mut query: Vec<String> = start.iter().map(|word| word.to_string()).collect();
@@ -1401,15 +1432,30 @@ fn readSongs(fields: &Fields) -> Vec<UpcomingSong> {
 		.collect()
 }
 
-fn readFoundSongs(fields: &Fields) -> Vec<FoundSong> {
+fn readFoundSongs(fields: &Fields) -> Vec<(FoundSong, Vec<String>)> {
 	fields
 		.chunk_by(|_, (key, _)| key != "file")
-		.map(|song| FoundSong {
-			file: getField(song, "file").unwrap_or_default().to_string(),
-			title: readTitle(song),
-			artist: getField(song, "Artist").unwrap_or_default().to_string(),
+		.filter(|song| getField(song, "file").is_some())
+		.map(|song| {
+			let found = FoundSong {
+				file: getField(song, "file").unwrap_or_default().to_string(),
+				title: readTitle(song),
+				artist: getField(song, "Artist").unwrap_or_default().to_string(),
+			};
+			let texts = vec![
+				found.title.clone(),
+				joinTags(song, &["Artist", "AlbumArtist"]),
+				joinTags(song, &["Album"]),
+				joinTags(song, &["Genre", "Composer", "Performer", "Date"]),
+			];
+			(found, texts)
 		})
 		.collect()
+}
+
+fn joinTags(song: &[(String, String)], names: &[&str]) -> String {
+	let tags = song.iter().filter(|(key, _)| names.contains(&key.as_str()));
+	tags.map(|(_, value)| value.as_str()).collect::<Vec<_>>().join(" ")
 }
 
 fn readTitle(song: &[(String, String)]) -> String {
@@ -1920,15 +1966,25 @@ done
 			|update| matches!(update, Update::Upcoming(songs) if songs.len() == 2),
 		);
 
-		let search = |text: &str| {
-			let (reply, songs) = channel();
-			let text = text.to_string();
-			harness.requests.send(Request::Search { text, reply }).unwrap();
-			songs.recv_timeout(Duration::from_secs(5)).unwrap()
+		let searchWith = |text: &str, allows_typos: bool| {
+			let (reply, found) = channel();
+			let request = Request::Search {
+				text: text.to_string(),
+				allows_typos,
+				reply,
+			};
+			harness.requests.send(request).unwrap();
+			found.recv_timeout(Duration::from_secs(5)).unwrap()
 		};
+		let search = |text: &str| searchWith(text, false).songs;
 		assert!(search(" ").is_empty());
 		assert!(search("\"nothing\" like (this").is_empty());
 		assert_eq!(search("sines tone").len(), 3);
+		assert_eq!(search("electronic")[0].title, "Opus Tone");
+		assert!(search("sinse").is_empty());
+		let similar = searchWith("sinse", true);
+		assert_eq!(similar.songs.len(), 3);
+		assert!(!similar.has_more);
 		let found = search("BLUE sines");
 		assert_eq!(found[0].title, "Blue Tone");
 		harness.requests.send(Request::PlayFile(found[0].file.clone())).unwrap();
@@ -2150,6 +2206,7 @@ done
 			"empty library",
 			|update| matches!(update, Update::Genres(genres) if genres.is_empty()),
 		);
+		assert!(search("blue").is_empty());
 		fs::rename(folder.join("unplugged"), folder.join("usb")).unwrap();
 		harness.waitFor(
 			"library to return",
@@ -2162,6 +2219,7 @@ done
 			"the copied song",
 			|update| matches!(update, Update::Genres(genres) if genres[0].song_count == 7),
 		);
+		assert_eq!(search("blue tone").len(), 2);
 
 		harness.requests.send(Request::Play(Selection::All)).unwrap();
 		harness.waitForSong("local music", |playing| playing.is_playing);

@@ -1,4 +1,5 @@
 use crate::dac::Card;
+use crate::search::{Index, Query};
 use crate::settings::ScreenSwitch;
 use crate::worker::{
 	Group, Playing, PlaylistChange, PlaylistGroup, Request, Selection, SongSource, UpcomingSong, Update,
@@ -14,6 +15,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Method, Response, Server};
 
+const MATCH_LIMIT: usize = 20;
 const BODY_LIMIT: u64 = 64 * 1024;
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 const CHANGE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -218,6 +220,25 @@ impl SharedState {
 		json!({"version": state.upcoming_version, "songs": state.upcoming})
 	}
 
+	fn findGroups(&self, query: &Query) -> [Vec<Value>; 4] {
+		let state = self.lock();
+		let isShortcut = |group: &&Group| matches!(group.selection, Selection::All | Selection::Favourites);
+		let readGroup = |group: &Group| (group.selection.clone(), Some(group.song_count));
+		let playlists = state.playlists.iter();
+		[
+			findItems(
+				playlists.map(|playlist| (Selection::Playlist(playlist.name.clone()), Some(playlist.song_count))),
+				query,
+			),
+			findItems(state.artists.iter().map(readGroup), query),
+			findItems(state.albums.iter().map(|album| (album.clone(), None)), query),
+			findItems(
+				state.genres.iter().filter(|group| !isShortcut(group)).map(readGroup),
+				query,
+			),
+		]
+	}
+
 	fn describeLibrary(&self) -> Value {
 		let state = self.lock();
 		let describeGroups = |groups: &[Group]| -> Vec<Value> {
@@ -235,6 +256,20 @@ impl SharedState {
 			"albums": albums.collect::<Vec<_>>(),
 		})
 	}
+}
+
+fn findItems(items: impl Iterator<Item = (Selection, Option<u32>)>, query: &Query) -> Vec<Value> {
+	let index = Index::new(items.map(|item| {
+		let mut texts = vec![item.0.title().to_string()];
+		if let Selection::Album { artist, .. } = &item.0 {
+			texts.push(artist.clone());
+		}
+		(item, texts)
+	}));
+	let found = index.find(query).into_iter().take(MATCH_LIMIT);
+	found
+		.map(|(selection, count)| describeItem(&selection, count))
+		.collect()
 }
 
 fn describeItem(selection: &Selection, song_count: Option<u32>) -> Value {
@@ -298,7 +333,7 @@ fn answer(request: &mut tiny_http::Request, state: &SharedState, requests: &Send
 			Err(status) => replyStatus(status),
 		},
 		(Method::Post, "/api/search") => match readBody::<Search>(request) {
-			Ok(search) => findSongs(search.text, requests),
+			Ok(search) => findMusic(&search.text, state, requests),
 			Err(status) => replyStatus(status),
 		},
 		(Method::Get, path) => match FILES.iter().find(|(name, ..)| *name == path) {
@@ -348,13 +383,36 @@ fn runCommand(command: Command, state: &SharedState, requests: &Sender<Request>)
 	replyStatus(if requests.send(request).is_ok() { 204 } else { 503 })
 }
 
-fn findSongs(text: String, requests: &Sender<Request>) -> Reply {
-	let (reply, songs) = channel();
-	let _ = requests.send(Request::Search { text, reply });
-	match songs.recv_timeout(REPLY_TIMEOUT) {
-		Ok(songs) => replyJson(&json!(songs)),
-		Err(_) => replyStatus(503),
+fn findMusic(text: &str, state: &SharedState, requests: &Sender<Request>) -> Reply {
+	let mut answer = Value::Null;
+	// Near matches would only hide the music that has the exact words
+	for allows_typos in [false, true] {
+		let (reply, songs) = channel();
+		let _ = requests.send(Request::Search {
+			text: text.to_string(),
+			allows_typos,
+			reply,
+		});
+		let Ok(found) = songs.recv_timeout(REPLY_TIMEOUT) else {
+			return replyStatus(503);
+		};
+		let groups = state.findGroups(&Query::new(text, allows_typos));
+		let is_empty = found.songs.is_empty() && groups.iter().all(Vec::is_empty);
+		let [playlists, artists, albums, genres] = groups;
+		answer = json!({
+			"playlists": playlists,
+			"artists": artists,
+			"albums": albums,
+			"genres": genres,
+			"songs": found.songs,
+			"has_more": found.has_more,
+			"is_similar": allows_typos && !is_empty,
+		});
+		if !is_empty {
+			break;
+		}
 	}
+	replyJson(&answer)
 }
 
 fn changePlaylist(change: SongChange, requests: &Sender<Request>) -> Reply {
@@ -405,6 +463,7 @@ fn reply(data: Vec<u8>, kind: &str, cache: &str) -> Reply {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::worker::{FoundSong, FoundSongs};
 	use std::io::Write;
 	use std::net::TcpStream;
 	use std::sync::mpsc::Receiver;
@@ -413,6 +472,22 @@ mod tests {
 		port: u16,
 		state: Arc<SharedState>,
 		received: Receiver<Request>,
+	}
+
+	fn ask(port: u16, start: &str, body: &str) -> (u16, String) {
+		let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+		let length = body.len();
+		write!(
+			stream,
+			"{start}\r\nHost: hi-pi\r\nConnection: close\r\nContent-Length: {length}\r\n\r\n{body}"
+		)
+		.unwrap();
+		let mut answer = Vec::new();
+		stream.read_to_end(&mut answer).unwrap();
+		let answer = String::from_utf8_lossy(&answer).into_owned();
+		let status = answer.split(' ').nth(1).unwrap().parse().unwrap();
+		let (_, body) = answer.split_once("\r\n\r\n").unwrap();
+		(status, body.to_string())
 	}
 
 	impl Page {
@@ -424,19 +499,7 @@ mod tests {
 		}
 
 		fn ask(&self, start: &str, body: &str) -> (u16, String) {
-			let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
-			let length = body.len();
-			write!(
-				stream,
-				"{start}\r\nHost: hi-pi\r\nConnection: close\r\nContent-Length: {length}\r\n\r\n{body}"
-			)
-			.unwrap();
-			let mut answer = Vec::new();
-			stream.read_to_end(&mut answer).unwrap();
-			let answer = String::from_utf8_lossy(&answer).into_owned();
-			let status = answer.split(' ').nth(1).unwrap().parse().unwrap();
-			let (_, body) = answer.split_once("\r\n\r\n").unwrap();
-			(status, body.to_string())
+			ask(self.port, start, body)
 		}
 
 		fn get(&self, path: &str) -> (u16, String) {
@@ -587,5 +650,67 @@ mod tests {
 		assert!(page.received.try_recv().is_err());
 		assert_eq!(page.post("/api/command", next).0, 204);
 		assert!(matches!(page.received.recv().unwrap(), Request::Next));
+	}
+
+	#[test]
+	fn searchesSongsAndGroups() {
+		let page = Page::new();
+		let group = |selection, song_count| Group { selection, song_count };
+		let beatles = Selection::Artist("The Beatles".into());
+		page.state.record(&Update::Genres(vec![
+			group(Selection::All, 9),
+			group(Selection::Genre("All Sorts".into()), 1),
+		]));
+		page.state.record(&Update::Artists(vec![group(beatles.clone(), 3)]));
+		page.state.record(&Update::Albums(vec![Selection::Album {
+			title: "Help".into(),
+			artist: "The Beatles".into(),
+		}]));
+		let song = FoundSong {
+			file: "USB/one.mp3".into(),
+			title: "Beetles".into(),
+			artist: String::new(),
+		};
+		let search = |text: &str, songs: &[FoundSong]| -> (Value, usize) {
+			thread::scope(|scope| {
+				let body = json!({ "text": text }).to_string();
+				let port = page.port;
+				let start = "POST /api/search HTTP/1.1\r\nContent-Type: application/json";
+				let answer = scope.spawn(move || ask(port, start, &body));
+				let mut tries = 0;
+				while let Ok(request) = page.received.recv_timeout(Duration::from_millis(500)) {
+					let Request::Search { reply, .. } = request else {
+						unreachable!()
+					};
+					tries += 1;
+					let songs = songs.to_vec();
+					reply.send(FoundSongs { songs, has_more: true }).unwrap();
+				}
+				(serde_json::from_str(&answer.join().unwrap().1).unwrap(), tries)
+			})
+		};
+
+		let (found, tries) = search("beatles", &[]);
+		assert_eq!(tries, 1);
+		assert_eq!(found["artists"][0]["selection"], json!(beatles));
+		assert_eq!(found["artists"][0]["song_count"], 3);
+		assert_eq!(found["albums"][0]["title"], "Help");
+		assert_eq!(found["is_similar"], false);
+		assert_eq!(found["has_more"], true);
+
+		let (found, tries) = search("beetles", &[]);
+		assert_eq!(tries, 2);
+		assert_eq!(found["artists"][0]["title"], "The Beatles");
+		assert_eq!(found["is_similar"], true);
+
+		let (found, tries) = search("beetles", &[song]);
+		assert_eq!(tries, 1);
+		assert_eq!(found["songs"][0]["title"], "Beetles");
+		assert_eq!(found["artists"], json!([]));
+
+		assert_eq!(search("nothing", &[]).0["is_similar"], false);
+		let genres = search("all", &[]).0["genres"].clone();
+		assert_eq!(genres.as_array().unwrap().len(), 1);
+		assert_eq!(genres[0]["title"], "All Sorts");
 	}
 }

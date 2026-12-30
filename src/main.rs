@@ -7,6 +7,7 @@ mod dac;
 mod display;
 mod mpd;
 mod playlists;
+mod search;
 mod settings;
 mod sources;
 mod tailscale;

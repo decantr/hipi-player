@@ -2,7 +2,6 @@
 
 const RETRY_DELAY = 1000;
 const SEARCH_DELAY = 250;
-const MATCH_LIMIT = 20;
 const SHORTCUTS = ["all", "favourites"];
 const SCREEN_SWITCHES = { status_bar: "Status bar", home_screen: "Home screen" };
 
@@ -13,7 +12,7 @@ let state = {};
 let library = { genres: [], artists: [], albums: [], playlists: [] };
 let upcoming = { songs: [] };
 let tab = "genres";
-let songs = [];
+let found = {};
 let search_text = "";
 let search_state = "";
 let search_timer;
@@ -49,6 +48,9 @@ async function update(seen_version) {
 		library = await ask("/api/library");
 		state = new_state;
 		showResults();
+		if (search_text) {
+			searchMusic();
+		}
 	}
 	if (new_state.upcoming_version !== upcoming.version) {
 		upcoming = await ask("/api/upcoming");
@@ -327,9 +329,9 @@ function buildMessage(text) {
 
 function buildSearchMessage() {
 	if (search_state !== "searching") {
-		return search_state === "failed" ? [buildMessage("Could not search the songs")] : [];
+		return search_state === "failed" ? [buildMessage("Could not search the music")] : [];
 	}
-	const message = buildMessage("Searching songs…");
+	const message = buildMessage("Searching…");
 	message.className = "searching";
 	message.prepend(buildSpinner());
 	return [message];
@@ -345,13 +347,25 @@ function buildSection(name, rows) {
 	return rows.length ? [heading, ...rows] : [];
 }
 
-function findMatches(items) {
-	const words = search_text.toLowerCase().split(/\s+/);
-	const isMatch = (item) => {
-		const text = `${item.title} ${item.artist}`.toLowerCase();
-		return words.every((word) => text.includes(word));
-	};
-	return items.filter(isMatch).slice(0, MATCH_LIMIT).map(buildMusicRow);
+function buildMatches() {
+	const matches = [
+		...buildSection("Playlists", (found.playlists || []).map(buildMusicRow)),
+		...buildSection("Artists", (found.artists || []).map(buildMusicRow)),
+		...buildSection("Albums", (found.albums || []).map(buildMusicRow)),
+		...buildSection("Genres", (found.genres || []).map(buildMusicRow)),
+		...buildSection("Songs", (found.songs || []).map(buildSongRow)),
+	];
+	if (found.is_similar) {
+		matches.unshift(buildMessage(`Nothing matches “${search_text}”. These are similar`));
+	}
+	if (found.has_more) {
+		matches.push(buildMessage(`Only the best ${found.songs.length} songs are here. Type more to find others`));
+	}
+	return [...matches, ...buildSearchMessage()];
+}
+
+function listTab() {
+	return library[tab].filter((item) => !isShortcut(item));
 }
 
 function showResults() {
@@ -360,34 +374,24 @@ function showResults() {
 	}
 	find("tabs").hidden = Boolean(search_text);
 	find("shortcuts").replaceChildren(...library.genres.filter(isShortcut).map(buildMusicRow));
-	const lists = { ...library, genres: library.genres.filter((item) => !isShortcut(item)) };
-	const rows = search_text
-		? [
-			...buildSection("Playlists", findMatches(lists.playlists)),
-			...buildSection("Artists", findMatches(lists.artists)),
-			...buildSection("Albums", findMatches(lists.albums)),
-			...buildSection("Genres", findMatches(lists.genres)),
-			...buildSection("Songs", songs.map(buildSongRow)),
-			...buildSearchMessage(),
-		]
-		: lists[tab].map(buildMusicRow);
+	const rows = search_text ? buildMatches() : listTab().map(buildMusicRow);
 	const tab_text = tab === "playlists" ? "No playlists yet. Tap + on a song to make one" : "No music found";
 	const empty_text = search_text ? "Nothing found" : tab_text;
 	find("results").replaceChildren(...(rows.length ? rows : [buildMessage(empty_text)]));
 }
 
-async function searchSongs() {
+async function searchMusic() {
 	const text = search_text;
-	let found = [];
+	let new_found = {};
 	let new_state = "";
 	try {
-		found = await ask("/api/search", { text });
+		new_found = await ask("/api/search", { text });
 	} catch (error) {
 		console.warn(error);
 		new_state = "failed";
 	}
 	if (text === search_text) {
-		songs = found;
+		found = new_found;
 		search_state = new_state;
 		showResults();
 	}
@@ -395,11 +399,11 @@ async function searchSongs() {
 
 find("search").addEventListener("input", (event) => {
 	search_text = event.target.value.trim();
-	songs = [];
+	found = {};
 	search_state = search_text ? "searching" : "";
 	clearTimeout(search_timer);
 	if (search_text) {
-		search_timer = setTimeout(searchSongs, SEARCH_DELAY);
+		search_timer = setTimeout(searchMusic, SEARCH_DELAY);
 	}
 	showResults();
 	find("library").scrollTop = 0;
