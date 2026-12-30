@@ -2,6 +2,8 @@
 name = "hi-pi"
 version = "0.1.0"
 edition = "2021"
+description = "Touch screen music player for the Raspberry Pi"
+license = "GPL-3.0-only"
 rust-version = "1.95"
 resolver = "3"
 

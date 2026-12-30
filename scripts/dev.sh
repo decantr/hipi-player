@@ -15,7 +15,7 @@ makeTestFiles() {
 }
 
 copyToMac() {
-	[ -n "$mac" ] || _error "set MAC, for example: make player-mac MAC=m4"
+	[ -n "$mac" ] || _error "set MAC, for example: make mac-run MAC=name"
 	# Tailscale SSH always exits 0, so check the output
 	ssh "$mac" 'export PATH=/opt/homebrew/bin:$PATH; command -v mpd' | grep -q mpd \
 		|| _error "mpd is missing on $mac, run: make mac-setup MAC=$mac"

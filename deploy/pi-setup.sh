@@ -453,7 +453,7 @@ setup() {
 		loginctl enable-linger "$player_user"
 	fi
 	lockBoot
-	_info "setup done, now restart the Pi, then run: make pi-tailscale and make player-deploy"
+	_info "setup done, now restart the Pi, then run: make pi-tailscale and make deploy"
 }
 
 status() {
