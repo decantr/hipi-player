@@ -329,6 +329,9 @@ component PlayingPage {
 	in property <bool> is-playing;
 	in property <string> song-title;
 	in property <string> song-artist;
+	in property <string> song-album;
+	in property <bool> has-source;
+	in property <bool> is-network-song;
 	in property <string> collection;
 	in property <int> elapsed;
 	in property <int> duration;
@@ -386,70 +389,93 @@ component PlayingPage {
 
 			VerticalLayout {
 				horizontal-stretch: 1;
-				spacing: 6px;
+				spacing: 1px;
 
-				HorizontalLayout {
-					spacing: 10px;
+				Text {
+					text: root.song-title;
+					color: Theme.text;
+					font-size: 24px;
+					font-weight: 700;
+					wrap: word-wrap;
+					overflow: elide;
+					height: min(self.preferred-height, 66px);
+				}
+
+				Text {
+					text: root.song-artist;
+					color: Theme.muted;
+					font-size: 18px;
+					overflow: elide;
+					height: 24px;
+				}
+
+				Text {
+					text: root.song-album;
+					color: Theme.muted;
+					font-size: 16px;
+					overflow: elide;
+					height: 22px;
+				}
+
+				if !root.is-airplay: HorizontalLayout {
+					vertical-stretch: 1;
+					alignment: space-between;
 
 					VerticalLayout {
-						horizontal-stretch: 1;
-						alignment: start;
-						spacing: 6px;
+						alignment: center;
 
-						Text {
-							text: root.song-title;
-							color: Theme.text;
-							font-size: 24px;
-							font-weight: 700;
-							wrap: word-wrap;
-							overflow: elide;
-							max-height: 64px;
-						}
-
-						Text {
-							text: root.song-artist;
-							color: Theme.muted;
-							font-size: 18px;
-							overflow: elide;
+						Image {
+							width: 28px;
+							height: 28px;
+							source: root.is-network-song ? @image-url("icons/nas.svg") : @image-url("icons/usb.svg");
+							colorize: Theme.muted;
+							visible: root.has-source;
 						}
 					}
 
-					if !root.is-airplay: VerticalLayout {
-						alignment: start;
+					VerticalLayout {
+						alignment: center;
 
 						IconButton {
+							height: 44px;
 							icon: root.is-favourite ? @image-url("icons/heart.svg") : @image-url("icons/heart-outline.svg");
-							icon-size: 44px;
+							icon-size: 40px;
 							is-active: root.is-favourite;
 							clicked => { root.toggle-favourite(); }
 						}
 					}
 				}
 
-				Rectangle {
+				if root.is-airplay: Rectangle {
 					vertical-stretch: 1;
 				}
 
-				Rectangle {
-					height: 4px;
-					border-radius: 2px;
-					background: Theme.pressed;
-
-					Rectangle {
-						x: 0;
-						width: root.duration > 0 ? parent.width * min(1, root.elapsed / root.duration) : 0px;
-						border-radius: 2px;
-						background: Theme.accent;
-					}
-				}
-
 				HorizontalLayout {
-					alignment: space-between;
+					height: 17px;
+					spacing: 10px;
 
 					Text {
 						text: root.formatTime(root.elapsed);
 						color: Theme.muted;
 						font-size: 14px;
+					}
+
+					VerticalLayout {
+						alignment: center;
+						horizontal-stretch: 1;
+
+						Rectangle {
+							height: 4px;
+							border-radius: 2px;
+							background: Theme.pressed;
+
+							Rectangle {
+								x: 0;
+								width: root.duration > 0 ? parent.width * min(1, root.elapsed / root.duration) : 0px;
+								border-radius: 2px;
+								background: Theme.accent;
+							}
+						}
 					}
 
 					Text {
@@ -655,6 +681,9 @@ export component App inherits Window {
 	in property <bool> is-playing;
 	in property <string> song-title;
 	in property <string> song-artist;
+	in property <string> song-album;
+	in property <bool> has-source;
+	in property <bool> is-network-song;
 	in property <int> elapsed;
 	in property <int> duration;
 	in property <image> cover;
@@ -832,6 +861,9 @@ export component App inherits Window {
 					is-playing: root.is-playing;
 					song-title: root.song-title;
 					song-artist: root.song-artist;
+					song-album: root.song-album;
+					has-source: root.has-source;
+					is-network-song: root.is-network-song;
 					collection: root.current-music.title;
 					is-airplay: root.is-airplay;
 					is-favourite: root.is-favourite;

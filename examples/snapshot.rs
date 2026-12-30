@@ -105,6 +105,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	app.set_is_favourite(true);
 	app.set_song_title("A Much Longer Title That Needs More Than One Line".into());
 	app.set_song_artist("Low Pass Filter".into());
+	app.set_song_album("A Very Long Album Name That Does Not Fit".into());
+	app.set_is_network_song(true);
 	app.set_elapsed(83);
 	app.set_duration(245);
 	if let Some(cover) = std::env::args().nth(2) {
@@ -133,6 +135,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		match PAGES.get(index) {
 			Some((page, tab, name)) => {
 				app.set_is_airplay(*name == "airplay");
+				app.set_has_source(*name != "airplay");
 				app.set_has_airplay(*name == "airplay");
 				app.set_has_network(*name != "settings");
 				app.set_sources(ModelRc::new(VecModel::from_iter([false, true].map(|is_network| {

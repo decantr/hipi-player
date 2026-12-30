@@ -64,11 +64,21 @@ pub struct UpcomingSong {
 	pub artist: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum SongSource {
+	#[default]
+	None,
+	Drive,
+	Network,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Playing {
 	pub file: String,
 	pub title: String,
 	pub artist: String,
+	pub album: String,
+	pub source: SongSource,
 	pub selection: Option<Selection>,
 	pub is_airplay: bool,
 	pub is_favourite: bool,
@@ -378,6 +388,15 @@ impl<P: Fn(Update)> Worker<P> {
 		Ok(())
 	}
 
+	fn findSource(&self, file: &str) -> SongSource {
+		let source = self.config.sources.iter().find(|source| isInSource(file, &source.name));
+		match source {
+			Some(source) if source.is_network => SongSource::Network,
+			Some(_) => SongSource::Drive,
+			None => SongSource::None,
+		}
+	}
+
 	fn isDrive(&self, name: &str) -> bool {
 		self.config
 			.sources
@@ -643,6 +662,8 @@ impl<P: Fn(Update)> Worker<P> {
 				file: "airplay".into(),
 				title: session.title.clone(),
 				artist: session.artist.clone(),
+				album: session.album.clone(),
+				source: SongSource::None,
 				selection: None,
 				is_airplay: true,
 				is_favourite: false,
@@ -652,6 +673,7 @@ impl<P: Fn(Update)> Worker<P> {
 			},
 			None => Playing {
 				is_favourite: self.favourites.contains(&self.playing.file),
+				source: self.findSource(&self.playing.file),
 				..self.playing.clone()
 			},
 		};
@@ -1204,6 +1226,8 @@ fn readPlaying(status: &Fields, song: &Fields, selection: Option<&Selection>) ->
 		file: file.to_string(),
 		title: readTitle(song),
 		artist: getField(song, "Artist").unwrap_or_default().to_string(),
+		album: getField(song, "Album").unwrap_or_default().to_string(),
+		source: SongSource::None,
 		selection: selection.cloned(),
 		is_airplay: false,
 		is_favourite: false,
@@ -1554,6 +1578,9 @@ done
 		) {
 			harness.requests.send(Request::Next).unwrap();
 		}
+		harness.waitForSong("the source of the song", |playing| {
+			playing.source == SongSource::Network
+		});
 		fs::rename(folder.join("share"), folder.join("off")).unwrap();
 		harness.waitFor("songs from the drive again", hasSongs(6));
 		// MPD has the short test song in memory, so it would first play on to its end
@@ -1626,7 +1653,7 @@ done
 
 		let Update::Genres(genres) = harness.waitFor(
 			"genres",
-			|update| matches!(update, Update::Genres(genres) if !genres.is_empty()),
+			|update| matches!(update, Update::Genres(genres) if genres.first().is_some_and(|all| all.song_count == 6)),
 		) else {
 			unreachable!()
 		};
@@ -1667,7 +1694,12 @@ done
 		);
 
 		harness.requests.send(Request::Play(tones)).unwrap();
-		harness.waitForSong("track 1", |playing| playing.title == "Green Tone" && playing.is_playing);
+		harness.waitForSong("track 1", |playing| {
+			playing.title == "Green Tone"
+				&& playing.album == "Tones"
+				&& playing.source == SongSource::Drive
+				&& playing.is_playing
+		});
 		harness.requests.send(Request::Next).unwrap();
 		harness.waitForSong("track 2", |playing| playing.title == "Blue Tone");
 		harness

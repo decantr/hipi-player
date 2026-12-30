@@ -26,6 +26,7 @@ pub struct Session {
 	pub is_playing: bool,
 	pub title: String,
 	pub artist: String,
+	pub album: String,
 	pub cover: Vec<u8>,
 	pub duration: f64,
 	has_new_cover: bool,
@@ -85,6 +86,7 @@ impl Session {
 				self.client = item.data;
 				self.title.clear();
 				self.artist.clear();
+				self.album.clear();
 				self.duration = 0.0;
 				self.setCover(Vec::new());
 			}
@@ -95,6 +97,7 @@ impl Session {
 					self.setPosition(0.0);
 				}
 			}
+			"asal" => self.album = text(),
 			"asar" => self.artist = text().trim_end_matches(VIDEO_LABEL).to_string(),
 			"astm" => {
 				if let Ok(bytes) = item.data.try_into() {
@@ -381,6 +384,8 @@ mod tests {
 		for artist in ["Foreigner • Video Available", "Foreigner"] {
 			session.apply(item("asar", artist.as_bytes()));
 			assert_eq!(session.artist, "Foreigner");
+			session.apply(item("asal", b"4"));
+			assert_eq!(session.album, "4");
 		}
 	}
 

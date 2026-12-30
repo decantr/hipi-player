@@ -19,7 +19,7 @@ use slint::{ComponentHandle, Image, ModelRc, VecModel};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
 use std::thread;
-use worker::{Group, Request, Selection, Update, Worker};
+use worker::{Group, Request, Selection, SongSource, Update, Worker};
 
 slint::include_modules!();
 
@@ -144,6 +144,9 @@ fn showUpdate(app: &App, update: Update, cover: Option<cover::Pixels>) {
 			app.set_is_favourite(playing.is_favourite);
 			app.set_song_title(playing.title.into());
 			app.set_song_artist(playing.artist.into());
+			app.set_song_album(playing.album.into());
+			app.set_has_source(playing.source != SongSource::None);
+			app.set_is_network_song(playing.source == SongSource::Network);
 			app.set_current_music(playing.selection.as_ref().map(buildMusicItem).unwrap_or_default());
 			app.set_is_playing(playing.is_playing);
 			app.set_elapsed(playing.elapsed as i32);
@@ -328,10 +331,10 @@ mod tests {
 		app.on_toggle_favourite(move || seen.set(seen.get() + 1));
 		app.set_song_title("A Much Longer Title That Needs More Than One Line".into());
 		app.set_page(Page::Playing);
-		screen.tap(584.0, 124.0);
+		screen.tap(584.0, 210.0);
 		assert_eq!(taps.get(), 1);
 		app.set_is_airplay(true);
-		screen.tap(584.0, 124.0);
+		screen.tap(584.0, 210.0);
 		assert_eq!(taps.get(), 1, "a song from AirPlay has no heart");
 	}
 
