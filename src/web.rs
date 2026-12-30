@@ -7,13 +7,14 @@ use serde_json::{json, Value};
 use std::io::{Cursor, Read};
 use std::net::SocketAddr;
 use std::sync::mpsc::{channel, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Method, Response, Server};
 
 const BODY_LIMIT: u64 = 64 * 1024;
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+const CHANGE_TIMEOUT: Duration = Duration::from_secs(5);
 const HTML: &str = "text/html; charset=utf-8";
 const CSS: &str = "text/css; charset=utf-8";
 const SCRIPT: &str = "text/javascript; charset=utf-8";
@@ -81,12 +82,17 @@ struct State {
 	cover: Vec<u8>,
 	notice: String,
 	is_scanning: bool,
+	is_cover_old: bool,
+	version: u64,
 	library_version: u64,
 	upcoming_version: u64,
 	cover_version: u64,
 }
 
-pub struct SharedState(Mutex<State>);
+pub struct SharedState {
+	state: Mutex<State>,
+	changed: Condvar,
+}
 
 impl SharedState {
 	pub fn new() -> Self {
@@ -94,16 +100,21 @@ impl SharedState {
 		let version = SystemTime::now()
 			.duration_since(UNIX_EPOCH)
 			.map_or(0, |time| time.as_millis() as u64);
-		SharedState(Mutex::new(State {
+		let state = State {
+			version,
 			library_version: version,
 			upcoming_version: version,
 			cover_version: version,
 			..Default::default()
-		}))
+		};
+		SharedState {
+			state: Mutex::new(state),
+			changed: Condvar::new(),
+		}
 	}
 
 	fn lock(&self) -> MutexGuard<'_, State> {
-		self.0.lock().unwrap_or_else(PoisonError::into_inner)
+		self.state.lock().unwrap_or_else(PoisonError::into_inner)
 	}
 
 	pub fn record(&self, update: &Update) {
@@ -113,18 +124,22 @@ impl SharedState {
 			Update::Artists(artists) => state.artists = artists.clone(),
 			Update::Albums(albums) => state.albums = albums.clone(),
 			Update::Playlists(playlists) => state.playlists = playlists.clone(),
-			Update::Playing(playing) => state.playing = playing.clone(),
+			Update::Playing(playing) => {
+				state.is_cover_old |= playing.file != state.playing.file;
+				state.playing = playing.clone();
+			}
 			Update::Notice(notice) => state.notice = notice.clone(),
 			Update::Scanning(is_scanning) => state.is_scanning = *is_scanning,
 			Update::Cover(cover) => {
 				state.cover = cover.clone();
 				state.cover_version += 1;
+				state.is_cover_old = false;
 			}
 			Update::Upcoming(songs) => {
 				state.upcoming = songs.clone();
 				state.upcoming_version += 1;
 			}
-			Update::Dacs { .. } | Update::Switching(_) | Update::Status(_) => {}
+			Update::Dacs { .. } | Update::Switching(_) | Update::Status(_) => return,
 		}
 		if matches!(
 			update,
@@ -132,16 +147,29 @@ impl SharedState {
 		) {
 			state.library_version += 1;
 		}
+		state.version += 1;
+		drop(state);
+		self.changed.notify_all();
+	}
+
+	fn waitForChange(&self, seen_version: u64) {
+		let state = self.lock();
+		drop(
+			self.changed
+				.wait_timeout_while(state, CHANGE_TIMEOUT, |state| state.version == seen_version),
+		);
 	}
 
 	fn describe(&self) -> Value {
 		let state = self.lock();
 		let playing = &state.playing;
 		json!({
+			"version": state.version,
 			"library_version": state.library_version,
 			"upcoming_version": state.upcoming_version,
 			"cover_version": state.cover_version,
 			"has_cover": !state.cover.is_empty(),
+			"is_cover_old": state.is_cover_old,
 			"is_scanning": state.is_scanning,
 			"notice": state.notice,
 			"file": playing.file,
@@ -226,9 +254,16 @@ pub fn startServer(address: SocketAddr, state: Arc<SharedState>, requests: Sende
 
 fn answer(request: &mut tiny_http::Request, state: &SharedState, requests: &Sender<Request>) -> Reply {
 	let method = request.method().clone();
-	let path = request.url().split('?').next().unwrap_or_default().to_string();
+	let (path, query) = request.url().split_once('?').unwrap_or((request.url(), ""));
+	let seen_version = query.strip_prefix("after=").and_then(|version| version.parse().ok());
+	let path = path.to_string();
 	match (method, path.as_str()) {
-		(Method::Get, "/api/state") => replyJson(&state.describe()),
+		(Method::Get, "/api/state") => {
+			if let Some(version) = seen_version {
+				state.waitForChange(version);
+			}
+			replyJson(&state.describe())
+		}
 		(Method::Get, "/api/library") => replyJson(&state.describeLibrary()),
 		(Method::Get, "/api/upcoming") => replyJson(&state.describeUpcoming()),
 		(Method::Get, "/api/cover") => replyCover(state.lock().cover.clone()),
@@ -436,6 +471,40 @@ mod tests {
 		let play = json!({"command": "play_song", "id": upcoming["songs"][0]["id"]});
 		assert_eq!(page.post("/api/command", &play.to_string()).0, 204);
 		assert!(matches!(page.received.recv().unwrap(), Request::PlaySong(id) if id == "7"));
+	}
+
+	#[test]
+	fn answersAsSoonAsSomethingChanges() {
+		let page = Page::new();
+		let play = |state: &SharedState, file: &str| {
+			state.record(&Update::Playing(Playing {
+				file: file.into(),
+				..Default::default()
+			}));
+		};
+		let read = |path: &str| serde_json::from_str::<Value>(&page.get(path).1).unwrap();
+		play(&page.state, "USB/one.mp3");
+		page.state.record(&Update::Cover(Vec::new()));
+		let old = read("/api/state");
+		assert_eq!(old["is_cover_old"], false);
+
+		let path = format!("/api/state?after={}", old["version"]);
+		let started = std::time::Instant::now();
+		let state = page.state.clone();
+		let skipping = thread::spawn(move || {
+			thread::sleep(Duration::from_millis(200));
+			play(&state, "USB/two.mp3");
+		});
+		let new = read(&path);
+		skipping.join().unwrap();
+		assert!(
+			started.elapsed() >= Duration::from_millis(200),
+			"nothing had changed yet"
+		);
+		assert_eq!(new["file"], "USB/two.mp3");
+		assert_eq!(new["is_cover_old"], true, "the cover is from the song before");
+		assert_eq!(read(&path)["file"], "USB/two.mp3");
+		assert!(started.elapsed() < CHANGE_TIMEOUT);
 	}
 
 	#[test]

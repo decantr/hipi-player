@@ -1,6 +1,6 @@
 "use strict";
 
-const POLL_INTERVAL = 1000;
+const RETRY_DELAY = 1000;
 const SEARCH_DELAY = 250;
 const MATCH_LIMIT = 20;
 const SHORTCUTS = ["all", "favourites"];
@@ -16,7 +16,7 @@ let songs = [];
 let search_text = "";
 let search_state = "";
 let search_timer;
-let poll_timer;
+let is_watching = false;
 let picked_song;
 
 async function ask(path, body) {
@@ -37,38 +37,45 @@ async function send(command, details) {
 		await ask("/api/command", { command, ...details });
 	} catch (error) {
 		console.warn(error);
+		update().catch(console.warn);
 	}
-	poll();
 }
 
-async function poll() {
-	clearTimeout(poll_timer);
-	try {
-		const new_state = await ask("/api/state");
-		if (new_state.library_version !== library.version) {
-			library = await ask("/api/library");
-			state = new_state;
-			showResults();
-		}
-		if (new_state.upcoming_version !== upcoming.version) {
-			upcoming = await ask("/api/upcoming");
-			find("upcoming-songs").replaceChildren(...upcoming.songs.map(buildUpcomingRow));
-		}
-		const has_new_selection = !isSame(state.selection, new_state.selection);
+async function update(seen_version) {
+	const new_state = await ask(seen_version ? `/api/state?after=${seen_version}` : "/api/state");
+	if (new_state.library_version !== library.version) {
+		library = await ask("/api/library");
 		state = new_state;
-		if (has_new_selection) {
-			showResults();
+		showResults();
+	}
+	if (new_state.upcoming_version !== upcoming.version) {
+		upcoming = await ask("/api/upcoming");
+		find("upcoming-songs").replaceChildren(...upcoming.songs.map(buildUpcomingRow));
+	}
+	const has_new_selection = !isSame(state.selection, new_state.selection);
+	state = new_state;
+	if (has_new_selection) {
+		showResults();
+	}
+	showPlaying();
+	showNotice(state.notice || (state.is_scanning ? "Looking for new music…" : ""));
+}
+
+async function watch() {
+	if (is_watching) {
+		return;
+	}
+	is_watching = true;
+	while (!document.hidden) {
+		try {
+			await update(state.version);
+		} catch (error) {
+			console.warn(error);
+			showNotice("Can't reach hi-pi. Trying again…");
+			await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY));
 		}
-		showPlaying();
-		showNotice(state.notice || (state.is_scanning ? "Looking for new music…" : ""));
-	} catch (error) {
-		console.warn(error);
-		showNotice("Can't reach hi-pi. Trying again…");
 	}
-	clearTimeout(poll_timer);
-	if (!document.hidden) {
-		poll_timer = setTimeout(poll, POLL_INTERVAL);
-	}
+	is_watching = false;
 }
 
 function isSame(first, second) {
@@ -132,8 +139,11 @@ function showPlaying() {
 		image.dataset.address = address;
 		image.hidden = !address;
 		if (address) {
+			image.classList.add("old");
 			image.src = address;
 		}
+	} else if (state.is_cover_old) {
+		image.classList.add("old");
 	}
 }
 
@@ -236,7 +246,7 @@ async function changePlaylist(name, change) {
 	} catch (error) {
 		showProblem(error.message);
 	}
-	await poll();
+	await update().catch(console.warn);
 	showPickerRows();
 }
 
@@ -365,14 +375,16 @@ find("picker-form").addEventListener("submit", (event) => {
 find("favourite").addEventListener("click", () => send("toggle_favourite", { file: state.file }));
 find("open").addEventListener("click", () => document.body.classList.add("shows-playing"));
 find("close").addEventListener("click", () => document.body.classList.remove("shows-playing"));
+find("cover-image").addEventListener("load", (event) => event.target.classList.remove("old"));
 find("cover-image").addEventListener("error", (event) => {
 	event.target.hidden = true;
 });
 document.addEventListener("visibilitychange", () => {
 	if (!document.hidden) {
-		poll();
+		update().catch(console.warn);
+		watch();
 	}
 });
 
 showResults();
-poll();
+watch();

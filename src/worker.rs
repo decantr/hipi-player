@@ -191,7 +191,7 @@ pub struct Worker<P: Fn(Update)> {
 	available: Vec<String>,
 	selection: Option<Selection>,
 	playing: Playing,
-	queue_place: Option<(String, String)>,
+	queue_place: Option<(String, usize)>,
 	notice: String,
 	status: Option<Status>,
 	is_updating: bool,
@@ -274,6 +274,8 @@ impl<P: Fn(Update)> Worker<P> {
 			}
 			let wait = if is_skipping {
 				SKIP_DELAY.saturating_sub(self.skipped_at.elapsed())
+			} else if self.needs_cover {
+				SKIP_DELAY
 			} else {
 				TICK
 			};
@@ -943,6 +945,9 @@ impl<P: Fn(Update)> Worker<P> {
 			.fetcher
 			.send(musicDir(&self.config.data_dir).join(&self.playing.file));
 		self.publishPlaying()?;
+		if let Some((version, _)) = self.queue_place.clone() {
+			self.loadUpcoming(&version)?;
+		}
 		if was_playing && self.fader.is_some() {
 			self.fadeOut();
 		} else if was_playing {
@@ -1071,7 +1076,7 @@ impl<P: Fn(Update)> Worker<P> {
 		if has_new_song {
 			self.needs_cover = !self.shown.is_airplay;
 		}
-		self.loadUpcoming(&status)?;
+		self.loadUpcoming(getField(&status, "playlist").unwrap_or_default())?;
 		if self.lost_since.is_none() {
 			self.resumeAfterDropout(getField(&status, "state"))?;
 		}
@@ -1170,15 +1175,16 @@ impl<P: Fn(Update)> Worker<P> {
 		Ok(())
 	}
 
-	fn loadUpcoming(&mut self, status: &Fields) -> Result<(), Error> {
-		let read = |name| getField(status, name).unwrap_or_default().to_string();
-		let queue_place = Some((read("playlist"), read("song")));
+	fn loadUpcoming(&mut self, version: &str) -> Result<(), Error> {
+		let queue_place = self
+			.queue_position
+			.map(|(position, _)| (version.to_string(), self.skip_to.unwrap_or(position)));
 		if queue_place == self.queue_place {
 			return Ok(());
 		}
 		let mut songs = Vec::new();
-		if let (Ok(position), Ok(length)) = (read("song").parse(), read("playlistlength").parse()) {
-			for (start, end) in findUpcoming(position, length) {
+		if let (Some((_, position)), Some((_, length))) = (&queue_place, self.queue_position) {
+			for (start, end) in findUpcoming(*position, length) {
 				songs.extend(readSongs(&self.send(&["playlistinfo", &format!("{start}:{end}")])?));
 			}
 		}
@@ -2031,6 +2037,10 @@ done
 			harness.waitForSong("the name of each skipped song", |playing| {
 				playing.title == songs[index].title
 			});
+			harness.waitFor(
+				"the songs after each skipped song",
+				|update| matches!(update, Update::Upcoming(after) if after[0] == songs[index + 1]),
+			);
 		}
 		harness.waitForSong("only the last one to play", |playing| {
 			playing.title == songs[1].title && playing.is_playing && playing.elapsed >= 1
