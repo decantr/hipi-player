@@ -801,7 +801,23 @@ dialog .row .icon:first-child {
 	box-shadow: 0 6px 20px rgb(0 0 0 / 60%);
 }
 
+#countdown {
+	flex: none;
+	width: 24px;
+	height: 24px;
+	rotate: -90deg;
+	fill: none;
+	stroke: rgb(0 0 0 / 15%);
+	stroke-width: 3;
+}
+
+#countdown-ring {
+	stroke: var(--background);
+	stroke-dasharray: 1;
+}
+
 #message-text {
+	flex: 1;
 	min-width: 0;
 	overflow-wrap: anywhere;
 }

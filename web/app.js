@@ -519,6 +519,8 @@ function showMessage(text, song) {
 	find("message").hidden = false;
 	clearTimeout(message_timer);
 	message_timer = setTimeout(hideMessage, MESSAGE_TIME);
+	find("countdown-ring").getAnimations().forEach((animation) => animation.cancel());
+	find("countdown-ring").animate({ strokeDashoffset: [0, 1] }, { duration: MESSAGE_TIME, fill: "forwards" });
 }
 
 function hideMessage() {
