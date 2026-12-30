@@ -49,7 +49,9 @@ make deploy
 
 ## Macos Development
 
-This needs Rust, `ffmpeg` and `mpd`. `make mac-setup` installs `mpd`.
+This needs [mise](https://mise.jdx.dev), `ffmpeg` and `mpd`. `make bootstrap` installs Rust with mise, and `make mac-setup` installs `mpd`.
+
+The commands are tasks in [mise.toml](mise.toml), so `mise run test` does the same as `make test`.
 
 | Command | Action |
 |---|---|

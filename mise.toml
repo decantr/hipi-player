@@ -1,0 +1,85 @@
+[tools]
+rust = { version = "1.95.0", components = "clippy,rustfmt" }
+
+[vars]
+pi = 'sh scripts/pi.sh "${HOST:-admin@hi-pi.local}"'
+
+[tasks.run]
+description = "Run the player on this Mac with test songs"
+run = "sh scripts/dev.sh run"
+
+[tasks.test]
+description = "Lint and test the player"
+run = [
+	"cargo fmt --check",
+	"cargo clippy --all-targets -- -D warnings",
+	"cargo test -- --include-ignored",
+]
+
+[tasks.test-pi]
+description = "Lint and test the player with the Pi's versions of MPD and Debian"
+run = "sh scripts/container.sh test"
+
+[tasks.shots]
+description = "Save pictures of each player screen in dev/shots"
+env = { SLINT_SCALE_FACTOR = "2" }
+run = ["mkdir -p dev/shots", "cargo run --example snapshot -- dev/shots"]
+
+[tasks.mac-setup]
+description = "Install what the player needs on this Mac; set MAC to use another"
+run = "${MAC:+ssh $MAC} sh -s -- setup < scripts/mac-setup.sh"
+
+[tasks.mac-teardown]
+description = "Undo mac-setup and delete the copied player; set MAC to use another"
+run = "${MAC:+ssh $MAC} sh -s -- teardown < scripts/mac-setup.sh"
+
+[tasks.mac-status]
+description = "Show what mac-setup added; set MAC to use another"
+run = "${MAC:+ssh $MAC} sh -s -- status < scripts/mac-setup.sh"
+
+[tasks.mac-run]
+description = "Copy the player to the Mac in MAC and open it there"
+raw = true
+run = 'sh scripts/dev.sh copy "$MAC"'
+
+[tasks.airplay-build]
+description = "Build the AirPlay receiver for the Pi, at the versions in airplay.Dockerfile"
+run = "sh scripts/container.sh airplay"
+
+[tasks.pi-setup]
+description = "Install what the player needs on the Pi. Asks for the Pi password"
+depends = ["airplay-build"]
+raw = true
+run = "{{vars.pi}} setup"
+
+[tasks.pi-share]
+description = "Connect the Pi to a music folder shared by another computer. Asks for its login"
+raw = true
+run = "{{vars.pi}} share"
+
+[tasks.pi-status]
+description = "Show what pi-setup changed on the Pi"
+raw = true
+run = "{{vars.pi}} status"
+
+[tasks.pi-tailscale]
+description = "Connect the Pi to your Tailscale network. Prints a link to approve it"
+raw = true
+run = "{{vars.pi}} tailscale"
+
+[tasks.build]
+description = "Build the player for the Pi, in a container on this Mac"
+run = "sh scripts/container.sh build"
+
+[tasks.deploy]
+description = "Copy the player to the Pi and restart it; set HOST to use another Pi"
+depends = ["build"]
+run = "{{vars.pi}} deploy"
+
+[tasks.logs]
+description = "Show the player's latest log lines"
+run = "{{vars.pi}} logs"
+
+[tasks.music-sync]
+description = "Copy new songs from the folder in FROM to the USB drive in the Pi. Never deletes songs"
+run = 'sh scripts/music-sync.sh "${HOST:-admin@hi-pi.local}" "$FROM"'
