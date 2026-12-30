@@ -3,6 +3,7 @@
 const POLL_INTERVAL = 1000;
 const SEARCH_DELAY = 250;
 const MATCH_LIMIT = 20;
+const SHORTCUTS = ["all", "favourites"];
 
 const find = (id) => document.getElementById(id);
 const tabs = [...document.querySelectorAll("[data-tab]")];
@@ -171,6 +172,10 @@ function buildMessage(text) {
 	return message;
 }
 
+function isShortcut(item) {
+	return SHORTCUTS.includes(item.selection.kind);
+}
+
 function buildSection(name, rows) {
 	const heading = document.createElement("h2");
 	heading.textContent = name;
@@ -191,14 +196,16 @@ function showResults() {
 		button.ariaCurrent = String(button.dataset.tab === tab);
 	}
 	find("tabs").hidden = Boolean(search_text);
+	find("shortcuts").replaceChildren(...library.genres.filter(isShortcut).map(buildMusicRow));
+	const lists = { ...library, genres: library.genres.filter((item) => !isShortcut(item)) };
 	const rows = search_text
 		? [
-			...buildSection("Artists", findMatches(library.artists)),
-			...buildSection("Albums", findMatches(library.albums)),
-			...buildSection("Genres", findMatches(library.genres)),
+			...buildSection("Artists", findMatches(lists.artists)),
+			...buildSection("Albums", findMatches(lists.albums)),
+			...buildSection("Genres", findMatches(lists.genres)),
 			...buildSection("Songs", songs.map(buildSongRow)),
 		]
-		: library[tab].map(buildMusicRow);
+		: lists[tab].map(buildMusicRow);
 	const empty_text = search_text ? "Nothing found" : "No music found";
 	find("results").replaceChildren(...(rows.length ? rows : [buildMessage(empty_text)]));
 }
