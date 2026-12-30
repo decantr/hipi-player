@@ -5,6 +5,7 @@ use crate::mpd::{getField, musicDir, quote, stateFile, Error, Fields, Output, Se
 use crate::settings::{readSetting, saveSetting};
 use crate::sources::{linkSources, listAvailable};
 use crate::tailscale;
+use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -25,10 +26,12 @@ const DROPOUT_LIMIT: Duration = Duration::from_secs(8);
 const NETWORK_SCAN_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const MAX_RESUME_TRIES: u32 = 10;
 const UPCOMING_LIMIT: usize = 50;
+const SEARCH_LIMIT: usize = 50;
 const FAVOURITES: &str = "Favourites.m3u";
 const AIRPLAY_RETRY: Duration = Duration::from_secs(5);
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Selection {
 	All,
 	Favourites,
@@ -60,6 +63,13 @@ pub struct Group {
 #[derive(Debug, Clone, PartialEq)]
 pub struct UpcomingSong {
 	pub id: String,
+	pub title: String,
+	pub artist: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FoundSong {
+	pub file: String,
 	pub title: String,
 	pub artist: String,
 }
@@ -107,6 +117,11 @@ pub struct SourceStatus {
 pub enum Request {
 	Play(Selection),
 	PlaySong(String),
+	PlayFile(String),
+	Search {
+		text: String,
+		reply: Sender<Vec<FoundSong>>,
+	},
 	TogglePlay,
 	ToggleFavourite,
 	Next,
@@ -697,6 +712,7 @@ impl<P: Fn(Update)> Worker<P> {
 			request,
 			Request::Play(_)
 				| Request::PlaySong(_)
+				| Request::PlayFile(_)
 				| Request::TogglePlay
 				| Request::Next
 				| Request::Previous
@@ -705,12 +721,16 @@ impl<P: Fn(Update)> Worker<P> {
 			self.stopAirPlay();
 		}
 		match request {
-			Request::Next | Request::Previous => {}
-			Request::Play(_) | Request::PlaySong(_) => self.skip_to = None,
+			Request::Next | Request::Previous | Request::Search { .. } => {}
+			Request::Play(_) | Request::PlaySong(_) | Request::PlayFile(_) => self.skip_to = None,
 			_ => self.finishSkip()?,
 		}
 		match request {
-			Request::Play(selection) => self.startQuietly(|worker| worker.play(selection))?,
+			Request::Play(selection) => self.startQuietly(|worker| worker.play(selection, None))?,
+			Request::PlayFile(file) => self.startQuietly(|worker| worker.play(Selection::All, Some(&file)))?,
+			Request::Search { text, reply } => {
+				let _ = reply.send(self.search(&text)?);
+			}
 			Request::PlaySong(id) if self.current.is_some() => {
 				self.startQuietly(|worker| worker.send(&["playid", &id]).map(|_| ()))?;
 			}
@@ -820,7 +840,7 @@ impl<P: Fn(Update)> Worker<P> {
 		self.startQuietly(|worker| worker.send(&["play", &position.to_string()]).map(|_| ()))
 	}
 
-	fn play(&mut self, selection: Selection) -> Result<(), Error> {
+	fn play(&mut self, selection: Selection, first: Option<&str>) -> Result<(), Error> {
 		if self.current.is_none() {
 			return Ok(());
 		}
@@ -846,9 +866,30 @@ impl<P: Fn(Update)> Worker<P> {
 		if !matches!(selection, Selection::Album { .. }) {
 			self.send(&["shuffle"])?;
 		}
+		if let Some(file) = first {
+			let song = self.send(&["playlistfind", &format!("(file == {})", quote(file))])?;
+			if let Some(id) = getField(&song, "Id") {
+				self.send(&["moveid", id, "0"])?;
+			}
+		}
 		self.send(&["play", "0"])?;
 		self.selection = Some(selection);
 		Ok(())
+	}
+
+	fn search(&mut self, text: &str) -> Result<Vec<FoundSong>, Error> {
+		let words: Vec<_> = text
+			.split_whitespace()
+			.map(|word| format!("(any contains {})", quote(word)))
+			.collect();
+		let filter = match words.as_slice() {
+			[] => return Ok(Vec::new()),
+			[word] => word.clone(),
+			words => format!("({})", words.join(" AND ")),
+		};
+		let filter = self.availableFilter(Some(filter)).unwrap_or_default();
+		let songs = self.send(&["search", &filter, "window", &format!("0:{SEARCH_LIMIT}")])?;
+		Ok(readFoundSongs(&songs))
 	}
 
 	fn addMatches(&mut self, tag: &str, value: &str) -> Result<(), Error> {
@@ -1207,6 +1248,17 @@ fn readSongs(fields: &Fields) -> Vec<UpcomingSong> {
 		.collect()
 }
 
+fn readFoundSongs(fields: &Fields) -> Vec<FoundSong> {
+	fields
+		.chunk_by(|_, (key, _)| key != "file")
+		.map(|song| FoundSong {
+			file: getField(song, "file").unwrap_or_default().to_string(),
+			title: readTitle(song),
+			artist: getField(song, "Artist").unwrap_or_default().to_string(),
+		})
+		.collect()
+}
+
 fn readTitle(song: &[(String, String)]) -> String {
 	let file = Path::new(getField(song, "file").unwrap_or_default());
 	let file_name = file.file_stem().unwrap_or_default().to_string_lossy();
@@ -1428,6 +1480,7 @@ done
 			rotation: 0,
 			sleep_minutes: 0,
 			airplay_name: String::new(),
+			web_port: None,
 			data_dir: folder.clone(),
 			dacs: Vec::new(),
 			sources: Vec::new(),
@@ -1466,6 +1519,7 @@ done
 			rotation: 0,
 			sleep_minutes: 0,
 			airplay_name: String::new(),
+			web_port: None,
 			data_dir: folder.clone(),
 			dacs: Vec::new(),
 			sources: Vec::new(),
@@ -1523,6 +1577,7 @@ done
 			rotation: 0,
 			sleep_minutes: 0,
 			airplay_name: String::new(),
+			web_port: None,
 			data_dir: folder.join("data"),
 			dacs: Vec::new(),
 			sources: vec![source("USB", "usb", false), source("Network", "share", true)],
@@ -1613,6 +1668,7 @@ done
 			rotation: 0,
 			sleep_minutes: 0,
 			airplay_name: "Test".into(),
+			web_port: None,
 			data_dir: folder.join("data"),
 			dacs: vec![Dac {
 				id: "Audio".into(),
@@ -1709,6 +1765,26 @@ done
 		harness.waitFor(
 			"the other songs of the artist",
 			|update| matches!(update, Update::Upcoming(songs) if songs.len() == 2),
+		);
+
+		let search = |text: &str| {
+			let (reply, songs) = channel();
+			let text = text.to_string();
+			harness.requests.send(Request::Search { text, reply }).unwrap();
+			songs.recv_timeout(Duration::from_secs(5)).unwrap()
+		};
+		assert!(search(" ").is_empty());
+		assert!(search("\"nothing\" like (this").is_empty());
+		assert_eq!(search("sines tone").len(), 3);
+		let found = search("BLUE sines");
+		assert_eq!(found[0].title, "Blue Tone");
+		harness.requests.send(Request::PlayFile(found[0].file.clone())).unwrap();
+		harness.waitForSong("the found song", |playing| {
+			playing.file == found[0].file && playing.selection == Some(Selection::All) && playing.is_playing
+		});
+		harness.waitFor(
+			"all other songs after it",
+			|update| matches!(update, Update::Upcoming(songs) if songs.len() == 5),
 		);
 
 		let favourite = harness.waitForSong("a song to keep", |playing| playing.is_playing);

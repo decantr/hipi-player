@@ -5,6 +5,8 @@ data_dir = "data"
 sleep_minutes = 10
 # The name in the AirPlay list. Leave it out to turn AirPlay off
 airplay_name = "hi-pi"
+# The page to control the music from a phone, with no password. Leave it out to turn the page off
+web_port = 80
 
 # In order of preference. Other USB DACs are used after these. IDs are from /proc/asound/cards
 # "level" is the volume of the DAC itself, 0dB if not set. The PS100 is silent at what it reports as 0 dB

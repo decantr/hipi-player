@@ -1,4 +1,5 @@
 data_dir = "dev/data"
+web_port = 8080
 
 [[dacs]]
 id = "Audio"

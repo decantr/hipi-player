@@ -1,0 +1,374 @@
+use crate::worker::{Group, Playing, Request, Selection, SongSource, Update};
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::io::{Cursor, Read};
+use std::net::SocketAddr;
+use std::sync::mpsc::{channel, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tiny_http::{Header, Method, Response, Server};
+
+const BODY_LIMIT: u64 = 64 * 1024;
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(5);
+const HTML: &str = "text/html; charset=utf-8";
+const CSS: &str = "text/css; charset=utf-8";
+const SCRIPT: &str = "text/javascript; charset=utf-8";
+const SVG: &str = "image/svg+xml";
+const FILES: [(&str, &str, &str); 14] = [
+	("/", HTML, include_str!("../web/index.html")),
+	("/style.css", CSS, include_str!("../web/style.css")),
+	("/app.js", SCRIPT, include_str!("../web/app.js")),
+	("/icons/back.svg", SVG, include_str!("../ui/icons/back.svg")),
+	("/icons/heart.svg", SVG, include_str!("../ui/icons/heart.svg")),
+	(
+		"/icons/heart-outline.svg",
+		SVG,
+		include_str!("../ui/icons/heart-outline.svg"),
+	),
+	("/icons/nas.svg", SVG, include_str!("../ui/icons/nas.svg")),
+	("/icons/next.svg", SVG, include_str!("../ui/icons/next.svg")),
+	("/icons/note.svg", SVG, include_str!("../ui/icons/note.svg")),
+	("/icons/pause.svg", SVG, include_str!("../ui/icons/pause.svg")),
+	("/icons/play.svg", SVG, include_str!("../ui/icons/play.svg")),
+	("/icons/previous.svg", SVG, include_str!("../ui/icons/previous.svg")),
+	("/icons/stop.svg", SVG, include_str!("../ui/icons/stop.svg")),
+	("/icons/usb.svg", SVG, include_str!("../ui/icons/usb.svg")),
+];
+
+type Reply = Response<Cursor<Vec<u8>>>;
+
+#[derive(Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case")]
+enum Command {
+	Play { selection: Selection },
+	PlayFile { file: String },
+	ToggleFavourite { file: String },
+	TogglePlay,
+	Next,
+	Previous,
+	StopAirplay,
+}
+
+#[derive(Deserialize)]
+struct Search {
+	text: String,
+}
+
+#[derive(Default)]
+struct State {
+	playing: Playing,
+	genres: Vec<Group>,
+	artists: Vec<Group>,
+	albums: Vec<Selection>,
+	cover: Vec<u8>,
+	notice: String,
+	is_scanning: bool,
+	library_version: u64,
+	cover_version: u64,
+}
+
+pub struct SharedState(Mutex<State>);
+
+impl SharedState {
+	pub fn new() -> Self {
+		// A page that stays open over a restart must not mistake new data for what it already has
+		let version = SystemTime::now()
+			.duration_since(UNIX_EPOCH)
+			.map_or(0, |time| time.as_millis() as u64);
+		SharedState(Mutex::new(State {
+			library_version: version,
+			cover_version: version,
+			..Default::default()
+		}))
+	}
+
+	fn lock(&self) -> MutexGuard<'_, State> {
+		self.0.lock().unwrap_or_else(PoisonError::into_inner)
+	}
+
+	pub fn record(&self, update: &Update) {
+		let mut state = self.lock();
+		match update {
+			Update::Genres(genres) => state.genres = genres.clone(),
+			Update::Artists(artists) => state.artists = artists.clone(),
+			Update::Albums(albums) => state.albums = albums.clone(),
+			Update::Playing(playing) => state.playing = playing.clone(),
+			Update::Notice(notice) => state.notice = notice.clone(),
+			Update::Scanning(is_scanning) => state.is_scanning = *is_scanning,
+			Update::Cover(cover) => {
+				state.cover = cover.clone();
+				state.cover_version += 1;
+			}
+			Update::Upcoming(_) | Update::Dacs { .. } | Update::Switching(_) | Update::Status(_) => {}
+		}
+		if matches!(update, Update::Genres(_) | Update::Artists(_) | Update::Albums(_)) {
+			state.library_version += 1;
+		}
+	}
+
+	fn describe(&self) -> Value {
+		let state = self.lock();
+		let playing = &state.playing;
+		json!({
+			"library_version": state.library_version,
+			"cover_version": state.cover_version,
+			"has_cover": !state.cover.is_empty(),
+			"is_scanning": state.is_scanning,
+			"notice": state.notice,
+			"file": playing.file,
+			"title": playing.title,
+			"artist": playing.artist,
+			"album": playing.album,
+			"source": match playing.source {
+				SongSource::None => "",
+				SongSource::Drive => "usb",
+				SongSource::Network => "nas",
+			},
+			"collection": playing.selection.as_ref().map(Selection::title),
+			"selection": playing.selection,
+			"is_airplay": playing.is_airplay,
+			"is_favourite": playing.is_favourite,
+			"is_playing": playing.is_playing,
+			"elapsed": playing.elapsed,
+			"duration": playing.duration,
+		})
+	}
+
+	fn describeLibrary(&self) -> Value {
+		let state = self.lock();
+		let describeGroups = |groups: &[Group]| -> Vec<Value> {
+			groups
+				.iter()
+				.map(|group| describeItem(&group.selection, Some(group.song_count)))
+				.collect()
+		};
+		let albums = state.albums.iter().map(|album| describeItem(album, None));
+		json!({
+			"version": state.library_version,
+			"genres": describeGroups(&state.genres),
+			"artists": describeGroups(&state.artists),
+			"albums": albums.collect::<Vec<_>>(),
+		})
+	}
+}
+
+fn describeItem(selection: &Selection, song_count: Option<u32>) -> Value {
+	let artist = match selection {
+		Selection::Album { artist, .. } => artist.as_str(),
+		_ => "",
+	};
+	json!({
+		"title": selection.title(),
+		"artist": artist,
+		"song_count": song_count,
+		"selection": selection,
+	})
+}
+
+pub fn startServer(address: SocketAddr, state: Arc<SharedState>, requests: Sender<Request>) -> Result<u16, String> {
+	let server = Server::http(address).map_err(|error| error.to_string())?;
+	let port = server.server_addr().to_ip().map_or(0, |address| address.port());
+	thread::spawn(move || {
+		for mut request in server.incoming_requests() {
+			let state = state.clone();
+			let requests = requests.clone();
+			// A phone that leaves the network in the middle of a cover must not hold up the others
+			thread::spawn(move || {
+				let reply = answer(&mut request, &state, &requests);
+				let _ = request.respond(reply);
+			});
+		}
+	});
+	Ok(port)
+}
+
+fn answer(request: &mut tiny_http::Request, state: &SharedState, requests: &Sender<Request>) -> Reply {
+	let method = request.method().clone();
+	let path = request.url().split('?').next().unwrap_or_default().to_string();
+	match (method, path.as_str()) {
+		(Method::Get, "/api/state") => replyJson(&state.describe()),
+		(Method::Get, "/api/library") => replyJson(&state.describeLibrary()),
+		(Method::Get, "/api/cover") => replyCover(state.lock().cover.clone()),
+		(Method::Post, "/api/command") => match readBody(request) {
+			Ok(command) => runCommand(command, state, requests),
+			Err(status) => replyStatus(status),
+		},
+		(Method::Post, "/api/search") => match readBody::<Search>(request) {
+			Ok(search) => findSongs(search.text, requests),
+			Err(status) => replyStatus(status),
+		},
+		(Method::Get, path) => match FILES.iter().find(|(name, ..)| *name == path) {
+			Some((_, kind, text)) => reply(text.as_bytes().to_vec(), kind, "no-cache"),
+			None => replyStatus(404),
+		},
+		_ => replyStatus(405),
+	}
+}
+
+fn readBody<T: DeserializeOwned>(request: &mut tiny_http::Request) -> Result<T, u16> {
+	// Browsers do not let other websites send this type, so they cannot control the music
+	let is_json = request
+		.headers()
+		.iter()
+		.any(|header| header.field.equiv("Content-Type") && header.value.as_str() == "application/json");
+	if !is_json {
+		return Err(415);
+	}
+	let mut body = Vec::new();
+	request
+		.as_reader()
+		.take(BODY_LIMIT)
+		.read_to_end(&mut body)
+		.map_err(|_| 400u16)?;
+	serde_json::from_slice(&body).map_err(|_| 400)
+}
+
+fn runCommand(command: Command, state: &SharedState, requests: &Sender<Request>) -> Reply {
+	let request = match command {
+		Command::Play { selection } => Request::Play(selection),
+		Command::PlayFile { file } => Request::PlayFile(file),
+		// The song may have changed since the page last looked
+		Command::ToggleFavourite { file } if file != state.lock().playing.file => return replyStatus(409),
+		Command::ToggleFavourite { .. } => Request::ToggleFavourite,
+		Command::TogglePlay => Request::TogglePlay,
+		Command::Next => Request::Next,
+		Command::Previous => Request::Previous,
+		Command::StopAirplay => Request::StopAirPlay,
+	};
+	replyStatus(if requests.send(request).is_ok() { 204 } else { 503 })
+}
+
+fn findSongs(text: String, requests: &Sender<Request>) -> Reply {
+	let (reply, songs) = channel();
+	let _ = requests.send(Request::Search { text, reply });
+	match songs.recv_timeout(SEARCH_TIMEOUT) {
+		Ok(songs) => replyJson(&json!(songs)),
+		Err(_) => replyStatus(503),
+	}
+}
+
+fn replyCover(cover: Vec<u8>) -> Reply {
+	match image::guess_format(&cover) {
+		// The page asks for each cover with its version in the address
+		Ok(format) => reply(cover, format.to_mime_type(), "max-age=86400"),
+		Err(_) => replyStatus(404),
+	}
+}
+
+fn replyJson(value: &Value) -> Reply {
+	reply(value.to_string().into_bytes(), "application/json", "no-store")
+}
+
+fn replyStatus(status: u16) -> Reply {
+	reply(Vec::new(), "text/plain", "no-store").with_status_code(status)
+}
+
+fn reply(data: Vec<u8>, kind: &str, cache: &str) -> Reply {
+	let headers = [
+		("Content-Type", kind),
+		("Cache-Control", cache),
+		("X-Content-Type-Options", "nosniff"),
+		("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'"),
+	];
+	headers
+		.iter()
+		.fold(Response::from_data(data), |response, (name, value)| {
+			response.with_header(Header::from_bytes(*name, *value).expect("the headers are plain text"))
+		})
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::io::Write;
+	use std::net::TcpStream;
+	use std::sync::mpsc::Receiver;
+
+	struct Page {
+		port: u16,
+		state: Arc<SharedState>,
+		received: Receiver<Request>,
+	}
+
+	impl Page {
+		fn new() -> Self {
+			let state = Arc::new(SharedState::new());
+			let (requests, received) = channel();
+			let port = startServer(([127, 0, 0, 1], 0).into(), state.clone(), requests).unwrap();
+			Page { port, state, received }
+		}
+
+		fn ask(&self, start: &str, body: &str) -> (u16, String) {
+			let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+			let length = body.len();
+			write!(
+				stream,
+				"{start}\r\nHost: hi-pi\r\nConnection: close\r\nContent-Length: {length}\r\n\r\n{body}"
+			)
+			.unwrap();
+			let mut answer = Vec::new();
+			stream.read_to_end(&mut answer).unwrap();
+			let answer = String::from_utf8_lossy(&answer).into_owned();
+			let status = answer.split(' ').nth(1).unwrap().parse().unwrap();
+			let (_, body) = answer.split_once("\r\n\r\n").unwrap();
+			(status, body.to_string())
+		}
+
+		fn get(&self, path: &str) -> (u16, String) {
+			self.ask(&format!("GET {path} HTTP/1.1"), "")
+		}
+
+		fn post(&self, path: &str, body: &str) -> (u16, String) {
+			self.ask(&format!("POST {path} HTTP/1.1\r\nContent-Type: application/json"), body)
+		}
+	}
+
+	#[test]
+	fn servesThePageAndItsState() {
+		let page = Page::new();
+		for (path, ..) in FILES {
+			assert_eq!(page.get(path).0, 200, "{path}");
+		}
+		assert_eq!(page.get("/../Cargo.toml").0, 404);
+		assert_eq!(page.get("/api/cover").0, 404);
+
+		let selection = Selection::Album {
+			title: "4".into(),
+			artist: "Foreigner".into(),
+		};
+		page.state.record(&Update::Albums(vec![selection.clone()]));
+		page.state.record(&Update::Playing(Playing {
+			title: "Say \"Hi\" <b>".into(),
+			source: SongSource::Network,
+			selection: Some(selection.clone()),
+			..Default::default()
+		}));
+		let state: Value = serde_json::from_str(&page.get("/api/state").1).unwrap();
+		assert_eq!(state["title"], "Say \"Hi\" <b>");
+		assert_eq!(state["source"], "nas");
+		assert_eq!(state["collection"], "4");
+		let library: Value = serde_json::from_str(&page.get("/api/library").1).unwrap();
+		assert_eq!(library["version"], state["library_version"]);
+		assert_eq!(library["albums"][0]["artist"], "Foreigner");
+
+		let play = json!({"command": "play", "selection": library["albums"][0]["selection"]});
+		assert_eq!(page.post("/api/command", &play.to_string()).0, 204);
+		assert!(matches!(page.received.recv().unwrap(), Request::Play(picked) if picked == selection));
+	}
+
+	#[test]
+	fn refusesOtherWebsitesAndOldPages() {
+		let page = Page::new();
+		let next = r#"{"command":"next"}"#;
+		assert_eq!(page.ask("POST /api/command HTTP/1.1", next).0, 415);
+		assert_eq!(page.ask("OPTIONS /api/command HTTP/1.1", "").0, 405);
+		assert_eq!(page.post("/api/command", r#"{"command":"quit"}"#).0, 400);
+		let favourite = r#"{"command":"toggle_favourite","file":"USB/old.mp3"}"#;
+		assert_eq!(page.post("/api/command", favourite).0, 409);
+		assert!(page.received.try_recv().is_err());
+		assert_eq!(page.post("/api/command", next).0, 204);
+		assert!(matches!(page.received.recv().unwrap(), Request::Next));
+	}
+}

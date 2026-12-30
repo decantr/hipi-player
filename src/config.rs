@@ -13,6 +13,7 @@ pub struct Config {
 	pub data_dir: PathBuf,
 	#[serde(default)]
 	pub airplay_name: String,
+	pub web_port: Option<u16>,
 	#[serde(default)]
 	pub dacs: Vec<Dac>,
 	pub sources: Vec<Source>,
@@ -104,6 +105,7 @@ mod tests {
 		assert_eq!(config.dacs[1].level.as_deref(), Some("100%"));
 		assert_eq!(config.sources[0].path, Path::new("/mnt/music"));
 		assert_eq!(config.airplay_name, "hi-pi");
+		assert_eq!(config.web_port, Some(80));
 	}
 
 	#[test]

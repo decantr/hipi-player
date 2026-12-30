@@ -9,6 +9,7 @@ mod mpd;
 mod settings;
 mod sources;
 mod tailscale;
+mod web;
 mod worker;
 
 use backlight::setBacklight;
@@ -16,9 +17,12 @@ use dac::Card;
 use mpd::Output;
 use settings::{readSetting, saveSetting};
 use slint::{ComponentHandle, Image, ModelRc, VecModel};
+use std::net::Ipv6Addr;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
+use std::sync::Arc;
 use std::thread;
+use web::SharedState;
 use worker::{Group, Request, Selection, SongSource, Update, Worker};
 
 slint::include_modules!();
@@ -42,8 +46,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	connectCallbacks(&app, requests.clone());
 	connectScreen(&app, &config);
 
+	let state = Arc::new(SharedState::new());
+	if let Some(port) = config.web_port {
+		// This also takes IPv4
+		let address = (Ipv6Addr::UNSPECIFIED, port).into();
+		if let Err(error) = web::startServer(address, state.clone(), requests.clone()) {
+			eprintln!("!! the web page is off, could not open port {port}: {error}");
+		}
+	}
+
 	let weak_app = app.as_weak();
 	let worker = Worker::new(config, asoundDir(), MPD_PORT, chooseOutput, move |update| {
+		state.record(&update);
 		let cover = match &update {
 			Update::Cover(data) => cover::decodeCover(data),
 			_ => None,
