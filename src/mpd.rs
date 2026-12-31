@@ -144,6 +144,7 @@ pub struct Server {
 	child: Child,
 	pub client: Client,
 	outputs: Vec<String>,
+	library: PathBuf,
 }
 
 impl Server {
@@ -166,7 +167,12 @@ impl Server {
 			match Client::connect(port) {
 				Ok(client) => {
 					let outputs = outputs.iter().map(|(name, _)| name.clone()).collect();
-					return Ok(Server { child, client, outputs });
+					return Ok(Server {
+						child,
+						client,
+						outputs,
+						library: data_dir.join("mpd.db"),
+					});
 				}
 				Err(error) => {
 					if let Some(status) = child.try_wait()? {
@@ -207,6 +213,22 @@ impl Server {
 
 	// The kill command lets MPD save the queue, which SIGKILL does not
 	pub fn stop(mut self) {
+		// MPD also saves an unfinished scan, which forgets songs
+		let copy = self.library.with_extension("copy");
+		let is_scanning = self
+			.client
+			.run(&["status"])
+			.is_ok_and(|status| getField(&status, "updating_db").is_some());
+		let has_copy = is_scanning && fs::copy(&self.library, &copy).is_ok();
+		self.stopProcess();
+		if has_copy {
+			if let Err(error) = fs::rename(&copy, &self.library) {
+				eprintln!("!! could not keep the library: {error}");
+			}
+		}
+	}
+
+	fn stopProcess(&mut self) {
 		let _ = self.client.run(&["kill"]);
 		for _ in 0..60 {
 			if !matches!(self.child.try_wait(), Ok(None)) {
