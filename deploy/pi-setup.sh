@@ -398,6 +398,13 @@ keepNetworkName() {
 	# Without an IPv6 address in the answer, a Mac waits 5 seconds each time it looks up the name
 	sed -i -e 's/^#*use-ipv6=.*/use-ipv6=no/' \
 		-e 's/^#*publish-aaaa-on-ipv4=.*/publish-aaaa-on-ipv4=yes/' /etc/avahi/avahi-daemon.conf
+	mkdir -p /etc/systemd/system/avahi-daemon.service.d
+	# The same happens when the IPv6 address arrives while Avahi starts
+	addFile /etc/systemd/system/avahi-daemon.service.d/hi-pi.conf <<-'EOF'
+		[Service]
+		ExecStartPre=-/bin/sh -c 'for n in $(seq 20); do ip -6 addr show dev eth0 scope global -tentative | grep -q inet6 && exit; sleep 0.5; done'
+	EOF
+	systemctl daemon-reload
 	systemctl restart avahi-daemon.service
 }
 
