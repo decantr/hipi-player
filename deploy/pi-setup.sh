@@ -301,6 +301,8 @@ addPlayerService() {
 		# Before the graphics driver is ready, Slint uses the wrong screen size and renderer
 		Wants=dev-dri-renderD128.device
 		After=dev-dri-renderD128.device
+		# So that it stops before the share, or a scan during a shutdown forgets the network songs
+		After=hi-pi-share.service
 
 		[Service]
 		User=$player_user
@@ -312,6 +314,8 @@ addPlayerService() {
 		Environment=SLINT_SCALE_FACTOR=2
 		Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$player_uid/bus
 		LimitRTPRIO=5
+		# Stops MPD with SIGKILL, because with SIGTERM it saves an unfinished scan and forgets songs
+		KillMode=mixed
 		# For the web page on port 80
 		AmbientCapabilities=CAP_NET_BIND_SERVICE
 		Restart=always
