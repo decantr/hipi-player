@@ -1053,6 +1053,48 @@ mod tests {
 	}
 
 	#[test]
+	fn lightsTheScreenForANotice() {
+		let screen = Screen::new();
+		let app = &screen.app;
+		app.set_sleep_after(600_000);
+		let lights = Rc::new(std::cell::RefCell::new(Vec::new()));
+		let (dims, powers) = (lights.clone(), lights.clone());
+		app.on_set_dim(move |is_dim| dims.borrow_mut().push(if is_dim { "dim" } else { "bright" }));
+		app.on_set_screen_power(move |is_on| powers.borrow_mut().push(if is_on { "on" } else { "off" }));
+		let wait = |seconds: u64| screen.wait(Duration::from_secs(seconds));
+		let readLights = || std::mem::take(&mut *lights.borrow_mut());
+
+		wait(50);
+		app.set_notice("The music drive is disconnected".into());
+		wait(50);
+		assert!(readLights().is_empty(), "a notice should restart the wait");
+		wait(20);
+		assert_eq!(readLights(), ["dim"]);
+		app.set_notice("".into());
+		wait(1);
+		assert!(
+			readLights().is_empty(),
+			"the end of a notice should not light the screen"
+		);
+		app.set_notice("No DAC is connected".into());
+		wait(1);
+		assert_eq!(readLights(), ["bright"]);
+
+		wait(70);
+		wait(600);
+		wait(1);
+		assert_eq!(
+			readLights(),
+			["dim", "off"],
+			"a notice that stays should not keep the light on"
+		);
+		app.set_notice("The music drive is disconnected".into());
+		wait(1);
+		assert!(!app.get_is_asleep());
+		assert_eq!(readLights(), ["on", "bright"]);
+	}
+
+	#[test]
 	fn sleepsOnlyWhenIdleAndSilent() {
 		let screen = Screen::new();
 		let app = &screen.app;

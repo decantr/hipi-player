@@ -1041,6 +1041,13 @@ export component App inherits Window {
 		}
 	}
 
+	changed notice => {
+		if (root.notice != "") {
+			root.wake();
+			root.noteActivity();
+		}
+	}
+
 	// Most switches finish sooner, and dimming for them only makes the screen flicker
 	Timer {
 		interval: 400ms;
