@@ -259,6 +259,37 @@ addSudoRule() {
 	chmod 440 "/etc/sudoers.d/$1"
 }
 
+addTouchRotation() {
+	addFile /usr/local/sbin/hi-pi-touch <<-'EOF'
+		#!/bin/sh
+		# usage: hi-pi-touch <config.toml>
+		# Slint turns only the picture, and the matrix for 90 in its guide is the one for 270
+
+		case "$(sed -n 's/^rotation *= *\([0-9]*\).*/\1/p' "$1")" in
+			90) matrix="0 1 0 -1 0 1" ;;
+			180) matrix="-1 0 1 0 -1 1" ;;
+			270) matrix="0 -1 1 1 0 0" ;;
+			*) matrix="1 0 0 0 1 0" ;;
+		esac
+		mkdir -p /run/udev/rules.d
+		echo "ENV{ID_INPUT_TOUCHSCREEN}==\"1\", ENV{LIBINPUT_CALIBRATION_MATRIX}=\"$matrix\"" >/run/udev/rules.d/90-hi-pi-touch.rules
+		udevadm control --reload
+
+		# The sensor sometimes does not answer while the Pi starts, and Linux tries only once
+		for device in /sys/bus/i2c/devices/*-005d; do
+			for attempt in 1 2 3 4 5; do
+				[ ! -e "$device" ] || [ -e "$device/driver" ] && break
+				echo "touch sensor missing, attempt $attempt"
+				echo "${device##*/}" >/sys/bus/i2c/drivers/Goodix-TS/bind
+				sleep 0.5
+			done
+		done
+		udevadm trigger --subsystem-match=input --action=change
+		udevadm settle --timeout=3
+	EOF
+	chmod 755 /usr/local/sbin/hi-pi-touch
+}
+
 addPlayerService() {
 	player_home=$(getent passwd "$player_user" | cut -d: -f6)
 	# A service of the login account starts seconds later, because it waits for the login system
@@ -274,6 +305,8 @@ addPlayerService() {
 		[Service]
 		User=$player_user
 		WorkingDirectory=$player_home/hi-pi
+		# Runs as root, and the player starts even if it fails
+		ExecStartPre=-+/usr/local/sbin/hi-pi-touch $player_home/hi-pi/config.toml
 		ExecStart=$player_home/hi-pi/hi-pi config.toml
 		RuntimeDirectory=hi-pi
 		Environment=SLINT_SCALE_FACTOR=2
@@ -446,6 +479,7 @@ setup() {
 	useNetworkd
 	keepNetworkName
 	installAirplay
+	addTouchRotation
 	addPlayerService
 	if [ ! -e "/var/lib/systemd/linger/$player_user" ]; then
 		# The player tells the AirPlay receiver to stop through the message bus of this account
