@@ -283,6 +283,10 @@ addTouchRotation() {
 				echo "${device##*/}" >/sys/bus/i2c/drivers/Goodix-TS/bind
 				sleep 0.5
 			done
+			# Linux asks the sensor for the finger only 41 times per second, which makes scrolling lag
+			for poll in "$device"/input/input*/poll; do
+				[ ! -e "$poll" ] || echo 12 >"$poll"
+			done
 		done
 		udevadm trigger --subsystem-match=input --action=change
 		udevadm settle --timeout=3
@@ -454,6 +458,13 @@ unlockBoot() {
 	mount -o remount,rw /boot/firmware || _error "could not unlock /boot/firmware"
 }
 
+slowClockSooner() {
+	# The normal 50 keeps the processor at full speed for seconds after each small task
+	addFile /etc/tmpfiles.d/hi-pi.conf <<-'EOF'
+		w /sys/devices/system/cpu/cpufreq/ondemand/sampling_down_factor - - - - 1
+	EOF
+}
+
 rotateBootText() {
 	grep -q 'fbcon=rotate' "$1" && return
 	record "boot text direction in $1"
@@ -491,6 +502,7 @@ setup() {
 	keepNetworkName
 	installAirplay
 	addTouchRotation
+	slowClockSooner
 	addPlayerService
 	if [ ! -e "/var/lib/systemd/linger/$player_user" ]; then
 		# The player tells the AirPlay receiver to stop through the message bus of this account

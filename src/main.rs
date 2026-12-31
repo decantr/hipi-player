@@ -34,6 +34,7 @@ slint::include_modules!();
 
 const MPD_PORT: u16 = 6600;
 const BACKLIGHTS: &str = "/sys/class/backlight";
+const COVERS_AHEAD: usize = 60;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
 	if airplay::isPauseCommand(std::env::args().nth(1).as_deref()) {
@@ -179,8 +180,11 @@ fn findMissingCovers(app: &App) -> Vec<Subject> {
 			};
 			let shown = app.global::<ShownTiles>();
 			let first = shown.get_first() as usize;
-			let rows = first..first + shown.get_count() as usize;
-			let missing = rows
+			let end = first + shown.get_count() as usize;
+			// A cover that arrives while its tile is on the screen draws the tile again, which makes scrolling lag
+			let nearby = (end..end + COVERS_AHEAD).chain(first.saturating_sub(COVERS_AHEAD)..first);
+			let missing = (first..end)
+				.chain(nearby)
 				.filter_map(|row| items.row_data(row))
 				.filter(|item| !item.has_cover);
 			missing.map(|item| buildSubject(&item)).collect()
@@ -462,6 +466,30 @@ mod tests {
 			self.wait(Duration::from_secs(3));
 		}
 
+		fn swipe(&self, x: f32, from: f32, to: f32) {
+			let button = PointerEventButton::Left;
+			let at = |y| slint::LogicalPosition::new(x, y);
+			self.window.dispatch_event(WindowEvent::PointerPressed {
+				position: at(from),
+				button,
+			});
+			for step in 1..=5 {
+				self.wait(Duration::from_millis(12));
+				let position = at(from + (to - from) * step as f32 / 5.0);
+				self.window.dispatch_event(WindowEvent::PointerMoved { position });
+			}
+			self.window.dispatch_event(WindowEvent::PointerReleased {
+				position: at(to),
+				button,
+			});
+		}
+
+		fn glide(&self, frames: usize) {
+			for _ in 0..frames {
+				self.wait(Duration::from_millis(16));
+			}
+		}
+
 		fn tap(&self, x: f32, y: f32) {
 			self.drag(x, y, y);
 		}
@@ -507,34 +535,37 @@ mod tests {
 		let played = Rc::new(Cell::new(0));
 		let count = played.clone();
 		app.on_play_music(move |_| count.set(count.get() + 1));
-		let button = PointerEventButton::Left;
-		let at = |y| slint::LogicalPosition::new(400.0, y);
-		let touch = |from: f32, to: f32| {
-			screen.window.dispatch_event(WindowEvent::PointerPressed {
-				position: at(from),
-				button,
-			});
-			for step in 1..=5 {
-				screen.wait(Duration::from_millis(12));
-				let position = at(from + (to - from) * step as f32 / 5.0);
-				screen.window.dispatch_event(WindowEvent::PointerMoved { position });
-			}
-			screen.window.dispatch_event(WindowEvent::PointerReleased {
-				position: at(to),
-				button,
-			});
-		};
-		let glide = |frames| (0..frames).for_each(|_| screen.wait(Duration::from_millis(16)));
-
-		glide(5);
-		touch(300.0, 150.0);
-		glide(10);
-		touch(200.0, 200.0);
-		glide(60);
+		screen.glide(5);
+		screen.swipe(400.0, 300.0, 150.0);
+		screen.glide(10);
+		screen.swipe(400.0, 200.0, 200.0);
+		screen.glide(60);
 		assert_eq!(played.get(), 0, "a touch that stops the list should not play");
-		touch(200.0, 200.0);
-		glide(20);
+		screen.swipe(400.0, 200.0, 200.0);
+		screen.glide(20);
 		assert_eq!(played.get(), 1, "a touch on a resting list should play");
+
+		app.set_upcoming(ModelRc::new(VecModel::from_iter((0..50).map(|index| UpcomingItem {
+			id: index.to_string().into(),
+			title: "Song".into(),
+			..Default::default()
+		}))));
+		let count = played.clone();
+		app.on_play_song(move |_| count.set(count.get() + 1));
+		app.set_page(Page::Upcoming);
+		screen.glide(5);
+		screen.swipe(570.0, 300.0, 150.0);
+		screen.glide(10);
+		screen.swipe(570.0, 200.0, 200.0);
+		screen.glide(60);
+		assert_eq!(played.get(), 1, "a touch that stops the list should not press a button");
+		let press = |y: f32| {
+			screen.swipe(570.0, y, y);
+			screen.glide(20);
+		};
+		press(200.0);
+		press(230.0);
+		assert!(played.get() > 1, "a button on a resting list should play");
 	}
 
 	fn buildSongs(files: &[&str]) -> Vec<Subject> {
@@ -607,10 +638,11 @@ mod tests {
 		assert_eq!(readNewest(), Some(vec![]), "another tab is open");
 		app.set_tab(MusicTab::Albums);
 		let count = {
-			let newest = readNewest().unwrap();
-			assert!((8..=14).contains(&newest.len()), "asked for {}", newest.len());
-			assert_eq!(Some(&newest), find(0..newest.len()).as_ref());
-			newest.len()
+			let newest = readNewest();
+			let count = app.global::<ShownTiles>().get_count() as usize;
+			assert!((8..=18).contains(&count), "shows {count}");
+			assert_eq!(newest, find(0..count + COVERS_AHEAD));
+			count
 		};
 
 		let cover = cover::Pixels::new(96, 96);
@@ -626,20 +658,31 @@ mod tests {
 		readNewest();
 		app.set_tab(MusicTab::Albums);
 		let newest = readNewest().unwrap();
-		assert_eq!(newest.len(), count - 1, "a cover on the screen does not load again");
+		assert_eq!(
+			newest.len(),
+			count + COVERS_AHEAD - 1,
+			"a cover on the screen does not load again"
+		);
 
 		screen.drag(200.0, 320.0, 40.0);
 		let newest = readNewest().unwrap();
 		let first = app.global::<ShownTiles>().get_first() as usize;
 		assert!(first > 3);
-		assert_eq!(Some(newest), find(first..first + count));
+		let mut nearby = find(first..first + count + COVERS_AHEAD).unwrap();
+		nearby.extend(find(0..3).unwrap());
+		nearby.extend(find(4..first).unwrap());
+		assert_eq!(newest, nearby, "the covers on the screen come first");
 
 		show();
-		assert_eq!(readNewest(), find(first..first + count), "a scan can bring new covers");
+		assert_eq!(
+			readNewest().map(|newest| newest.len()),
+			Some(first + count + COVERS_AHEAD),
+			"a scan can bring new covers"
+		);
 		app.set_page(Page::Settings);
 		assert_eq!(readNewest(), Some(vec![]));
 		app.set_page(Page::Music);
-		assert_eq!(readNewest(), find(0..count));
+		assert_eq!(readNewest(), find(0..count + COVERS_AHEAD));
 		app.set_tab(MusicTab::Genres);
 		assert_eq!(readNewest(), Some(vec![]));
 

@@ -1,4 +1,4 @@
-import { Theme, Spinner, IconButton, TextButton, SideTab, Shortcut, HomeTile, Thumbnail, Tile, Header } from "theme.slint";
+import { Theme, Spinner, IconButton, TextButton, SideTab, Shortcut, HomeTile, GlidingList, Thumbnail, Tile, Header } from "theme.slint";
 
 export enum MusicKind { all, favourites, unsorted, genre, artist, album, playlist }
 export enum MusicTab { genres, artists, albums, playlists }
@@ -130,10 +130,8 @@ component MusicList {
 	property <length> row-height: 64px + root.gap;
 	property <int> columns: root.width > root.height ? 2 : 1;
 	property <length> tile-width: (root.width - 32px - root.gap * (root.columns - 1)) / root.columns;
-	// Only the rows on the screen get a tile, because the Pi is too slow for thousands of them
-	property <int> first-row: max(0, floor(-list.content-y / root.row-height) - 1);
-	property <int> first-item: root.first-row * root.columns;
-	property <int> tile-count: (ceil(root.height / root.row-height) + 3) * root.columns;
+	property <int> first-item: list.first-row * root.columns;
+	property <int> tile-count: list.row-count * root.columns;
 
 	function noteShown() {
 		ShownTiles.first = root.first-item;
@@ -144,21 +142,8 @@ component MusicList {
 	changed first-item => { root.noteShown(); }
 	changed tile-count => { root.noteShown(); }
 
-	property <bool> is-moving;
-	property <bool> stops-glide;
-
-	// A list only passes a touch on after 100 ms, so it must still count as moving then
-	settle := Timer {
-		interval: 200ms;
-		running: root.is-moving;
-		triggered => { root.is-moving = false; }
-	}
-
-	list := Flickable {
-		changed content-y => {
-			root.is-moving = true;
-			settle.restart();
-		}
+	list := GlidingList {
+		row-height: root.row-height;
 		content-width: self.width;
 		content-height: ceil(root.items.length / root.columns) * root.row-height + root.gap;
 
@@ -183,9 +168,9 @@ component MusicList {
 			detail: self.item.song-count > 0 ? self.item.song-count : "";
 			is-active: root.current.title != "" && self.item.kind == root.current.kind && self.item.name == root.current.name && self.item.artist == root.current.artist;
 			enabled: !root.is-switching && (self.item.kind != MusicKind.playlist || self.item.song-count > 0);
-			touched => { root.stops-glide = root.is-moving; }
+			touched => { list.noteTouch(); }
 			clicked => {
-				if (!root.stops-glide) {
+				if (!list.stops-glide) {
 					root.play(self.item);
 				}
 			}
@@ -768,18 +753,28 @@ component UpcomingPage {
 			vertical-stretch: 1;
 		}
 
-		if root.songs.length > 0: Flickable {
+		if root.songs.length > 0: list := GlidingList {
+			row-height: 74px;
 			vertical-stretch: 1;
 			content-width: self.width;
-			content-height: root.songs.length * 74px;
+			content-height: root.songs.length * self.row-height;
 
-			for song[index] in root.songs: Rectangle {
+			for slot in list.row-count: row := Rectangle {
+				property <int> wanted-index: list.first-row + mod(slot - list.first-row, list.row-count);
+				// Set and not bound, because a binding draws the row again even when its result is the same
+				property <int> index;
+				init => { self.index = self.wanted-index; }
+				changed wanted-index => { self.index = self.wanted-index; }
+				property <UpcomingItem> song: root.songs[self.index];
+
 				x: 16px;
-				y: index * 74px;
+				y: self.index * list.row-height;
 				width: root.width - 32px;
 				height: 64px;
 				border-radius: 10px;
 				background: Theme.surface;
+				cache-rendering-hint: true;
+				visible: self.index < root.songs.length;
 
 				HorizontalLayout {
 					padding-left: 8px;
@@ -790,8 +785,8 @@ component UpcomingPage {
 						alignment: center;
 
 						Thumbnail {
-							cover: song.cover;
-							has-cover: song.has-cover;
+							cover: row.song.cover;
+							has-cover: row.song.has-cover;
 						}
 					}
 
@@ -800,15 +795,15 @@ component UpcomingPage {
 						horizontal-stretch: 1;
 
 						Text {
-							text: song.title;
+							text: row.song.title;
 							color: Theme.text;
 							font-size: 17px;
 							font-weight: 600;
 							overflow: elide;
 						}
 
-						if song.artist != "": Text {
-							text: song.artist;
+						if row.song.artist != "": Text {
+							text: row.song.artist;
 							color: Theme.muted;
 							font-size: 14px;
 							overflow: elide;
@@ -822,7 +817,12 @@ component UpcomingPage {
 							text: "Play";
 							icon: @image-url("icons/play.svg");
 							enabled: !root.is-switching;
-							clicked => { root.play-song(song.id); }
+							touched => { list.noteTouch(); }
+							clicked => {
+								if (!list.stops-glide) {
+									root.play-song(row.song.id);
+								}
+							}
 						}
 					}
 				}

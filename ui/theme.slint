@@ -54,6 +54,34 @@ export component IconButton {
 	}
 }
 
+export component GlidingList inherits Flickable {
+	in property <length> row-height;
+	// Only the rows on the screen are built, because the Pi is too slow for thousands of them
+	out property <int> first-row: max(0, floor(-root.content-y / root.row-height) - 1);
+	out property <int> row-count: ceil(root.height / root.row-height) + 3;
+	property <bool> is-moving;
+	// A touch that stops the list should not press what is under it
+	out property <bool> stops-glide;
+
+	public function noteTouch() {
+		root.stops-glide = root.is-moving;
+	}
+
+	changed content-y => {
+		root.is-moving = true;
+		settle.restart();
+	}
+
+	// A list only passes a touch on after 100 ms, so it must still count as moving then
+	settle := Timer {
+		interval: 200ms;
+		running: root.is-moving;
+		triggered => { root.is-moving = false; }
+	}
+
+	@children
+}
+
 export component Thumbnail inherits Rectangle {
 	in property <image> cover;
 	in property <bool> has-cover;
@@ -165,6 +193,7 @@ export component TextButton {
 	in property <string> text;
 	in property <image> icon;
 	in property <bool> enabled: true;
+	callback touched;
 	callback clicked;
 
 	opacity: root.enabled ? 1 : 0.35;
@@ -207,6 +236,11 @@ export component TextButton {
 
 	touch := TouchArea {
 		enabled: root.enabled;
+		pointer-event(event) => {
+			if (event.kind == PointerEventKind.down) {
+				root.touched();
+			}
+		}
 		clicked => { root.clicked(); }
 	}
 }
