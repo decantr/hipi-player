@@ -450,6 +450,13 @@ unlockBoot() {
 	mount -o remount,rw /boot/firmware || _error "could not unlock /boot/firmware"
 }
 
+rotateBootText() {
+	grep -q 'fbcon=rotate' "$1" && return
+	record "boot text direction in $1"
+	# 1 matches rotation = 90 in the config, and 3 matches 270
+	sed -i '1s/$/ fbcon=rotate:1/' "$1"
+}
+
 lockBoot() {
 	# The Pi cannot start without these files, and a power cut can damage a writable FAT partition
 	if ! grep -qE '^[^#]+[[:space:]]/boot/firmware[[:space:]]+vfat[[:space:]]+([^[:space:]]+,)?ro[,[:space:]]' /etc/fstab; then
@@ -486,6 +493,7 @@ setup() {
 		record "linger $player_user"
 		loginctl enable-linger "$player_user"
 	fi
+	rotateBootText /boot/firmware/cmdline.txt
 	lockBoot
 	_info "setup done, now restart the Pi, then run: make pi-tailscale and make deploy"
 }
