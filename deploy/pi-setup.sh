@@ -362,12 +362,14 @@ installAirplay() {
 useNetworkd() {
 	mkdir -p /etc/systemd/network /etc/systemd/networkd.conf.d /etc/systemd/resolved.conf.d
 	# Without the client setting, the router sees a new device and gives it another address
+	# A second IPv6 address, from the router, makes Avahi see its own name as taken
 	addFile /etc/systemd/network/10-hi-pi.network <<-'EOF'
 		[Match]
 		Name=eth0
 
 		[Network]
-		DHCP=yes
+		DHCP=ipv4
+		IPv6AcceptRA=no
 
 		[DHCPv4]
 		ClientIdentifier=mac
@@ -402,7 +404,7 @@ keepNetworkName() {
 	# The same happens when the IPv6 address arrives while Avahi starts
 	addFile /etc/systemd/system/avahi-daemon.service.d/hi-pi.conf <<-'EOF'
 		[Service]
-		ExecStartPre=-/bin/sh -c 'for n in $(seq 20); do ip -6 addr show dev eth0 scope global -tentative | grep -q inet6 && exit; sleep 0.5; done'
+		ExecStartPre=-/bin/sh -c 'for n in $(seq 20); do ip -6 addr show dev eth0 scope link -tentative | grep -q inet6 && exit; sleep 0.5; done'
 	EOF
 	systemctl daemon-reload
 	systemctl restart avahi-daemon.service
