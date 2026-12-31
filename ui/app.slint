@@ -844,6 +844,14 @@ component SettingsPage {
 	callback rescan;
 	callback toggle-status-bar;
 	callback toggle-home;
+	callback flip-screen;
+	property <bool> is-flip-ready;
+
+	Timer {
+		interval: 4s;
+		running: root.is-flip-ready;
+		triggered => { root.is-flip-ready = false; }
+	}
 
 	VerticalLayout {
 		Header {
@@ -911,6 +919,17 @@ component SettingsPage {
 					detail: root.uses-home ? "On" : "Off";
 					clicked => { root.toggle-home(); }
 				}
+
+				Tile {
+					title: "Flip screen";
+					detail: root.is-flip-ready ? "Tap again. The music stops" : "";
+					clicked => {
+						if (root.is-flip-ready) {
+							root.flip-screen();
+						}
+						root.is-flip-ready = !root.is-flip-ready;
+					}
+				}
 			}
 		}
 	}
@@ -976,6 +995,7 @@ export component App inherits Window {
 	callback set-dim(bool);
 	callback status-bar-changed(bool);
 	callback home-changed(bool);
+	callback flip-screen;
 	callback load-covers;
 
 	property <int> first-shown: ShownTiles.first;
@@ -1220,6 +1240,7 @@ export component App inherits Window {
 						root.is-at-home = true;
 						root.home-changed(root.uses-home);
 					}
+					flip-screen => { root.flip-screen(); }
 				}
 			}
 		}

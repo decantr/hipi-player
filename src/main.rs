@@ -19,7 +19,7 @@ use backlight::setBacklight;
 use dac::Card;
 use mpd::Output;
 use playlists::FAVOURITES;
-use settings::ScreenSwitch;
+use settings::{readSetting, saveSetting, ScreenSwitch};
 use slint::{ComponentHandle, Image, Model, ModelRc, VecModel};
 use std::net::Ipv6Addr;
 use std::path::{Path, PathBuf};
@@ -35,6 +35,7 @@ slint::include_modules!();
 const MPD_PORT: u16 = 6600;
 const BACKLIGHTS: &str = "/sys/class/backlight";
 const COVERS_AHEAD: usize = 60;
+const FLIP_SETTING: &str = "flip-screen";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
 	if airplay::isPauseCommand(std::env::args().nth(1).as_deref()) {
@@ -43,8 +44,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	}
 	let path = std::env::args().nth(1).unwrap_or("/etc/hi-pi/config.toml".into());
 	let config = config::loadConfig(Path::new(&path))?;
-	if config.rotation != 0 {
-		std::env::set_var("SLINT_KMS_ROTATION", config.rotation.to_string());
+	let rotation = chooseRotation(config.rotation, isFlipped(&config.data_dir));
+	if rotation != 0 {
+		std::env::set_var("SLINT_KMS_ROTATION", rotation.to_string());
 	}
 
 	let app = App::new()?;
@@ -87,6 +89,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let _ = requests.send(Request::Quit);
 	thread.join().map_err(|_| "the player thread failed")?;
 	Ok(())
+}
+
+fn isFlipped(data_dir: &Path) -> bool {
+	readSetting(data_dir, FLIP_SETTING).as_deref() == Some("on")
+}
+
+fn chooseRotation(rotation: u16, is_flipped: bool) -> u16 {
+	if is_flipped {
+		(rotation + 180) % 360
+	} else {
+		rotation
+	}
 }
 
 fn asoundDir() -> PathBuf {
@@ -269,6 +283,18 @@ fn connectScreen(app: &App, config: &config::Config) {
 
 	app.set_shows_status_bar(ScreenSwitch::StatusBar.read(&config.data_dir));
 	app.set_uses_home(ScreenSwitch::HomeScreen.read(&config.data_dir));
+
+	let data_dir = config.data_dir.clone();
+	app.on_flip_screen(move || {
+		let value = if isFlipped(&data_dir) { "off" } else { "on" };
+		match saveSetting(&data_dir, FLIP_SETTING, value) {
+			// Slint reads the rotation only at the start, and systemd starts the player again
+			Ok(()) => {
+				let _ = slint::quit_event_loop();
+			}
+			Err(error) => eprintln!("!! could not save the screen direction: {error}"),
+		}
+	});
 }
 
 fn showUpdate(app: &App, update: Update, cover: Option<cover::Pixels>) {
@@ -966,6 +992,39 @@ mod tests {
 			));
 		}
 		std::fs::remove_dir_all(&folder).unwrap();
+	}
+
+	#[test]
+	fn turnsTheScreenAround() {
+		let folder = std::env::temp_dir().join(format!("hi-pi-flip-{}", std::process::id()));
+		std::fs::create_dir_all(&folder).unwrap();
+		assert_eq!(chooseRotation(90, isFlipped(&folder)), 90);
+		saveSetting(&folder, FLIP_SETTING, "on").unwrap();
+		assert_eq!(chooseRotation(90, isFlipped(&folder)), 270);
+		assert_eq!(chooseRotation(270, true), 90);
+		saveSetting(&folder, FLIP_SETTING, "off").unwrap();
+		assert_eq!(chooseRotation(90, isFlipped(&folder)), 90);
+		std::fs::remove_dir_all(&folder).unwrap();
+	}
+
+	#[test]
+	fn flipsOnlyAfterASecondTap() {
+		let screen = Screen::new();
+		let app = &screen.app;
+		let flips = Rc::new(Cell::new(0));
+		let seen = flips.clone();
+		app.on_flip_screen(move || seen.set(seen.get() + 1));
+		app.set_page(Page::Settings);
+		screen.drag(300.0, 300.0, 20.0);
+		screen.wait(Duration::from_secs(2));
+		let tap = || screen.tap(300.0, 315.0);
+		tap();
+		assert_eq!(flips.get(), 0, "one tap should only ask");
+		screen.wait(Duration::from_secs(5));
+		tap();
+		assert_eq!(flips.get(), 0, "a late second tap should ask again");
+		tap();
+		assert_eq!(flips.get(), 1);
 	}
 
 	#[test]

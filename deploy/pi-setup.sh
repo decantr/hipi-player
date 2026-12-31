@@ -265,7 +265,13 @@ addTouchRotation() {
 		# usage: hi-pi-touch <config.toml>
 		# Slint turns only the picture, and the matrix for 90 in its guide is the one for 270
 
-		case "$(sed -n 's/^rotation *= *\([0-9]*\).*/\1/p' "$1")" in
+		rotation=$(sed -n 's/^rotation *= *\([0-9]*\).*/\1/p' "$1")
+		data_dir=$(sed -n 's/^data_dir *= *"\(.*\)".*/\1/p' "$1")
+		cd "$(dirname "$1")" || exit 1
+		if [ "$(cat "$data_dir/flip-screen" 2>/dev/null)" = on ]; then
+			rotation=$(((${rotation:-0} + 180) % 360))
+		fi
+		case "$rotation" in
 			90) matrix="0 1 0 -1 0 1" ;;
 			180) matrix="-1 0 1 0 -1 1" ;;
 			270) matrix="0 -1 1 1 0 0" ;;
