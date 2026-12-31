@@ -131,9 +131,9 @@ component MusicList {
 	property <int> columns: root.width > root.height ? 2 : 1;
 	property <length> tile-width: (root.width - 32px - root.gap * (root.columns - 1)) / root.columns;
 	// Only the rows on the screen get a tile, because the Pi is too slow for thousands of them
-	property <int> first-row: max(0, floor(-list.content-y / root.row-height));
+	property <int> first-row: max(0, floor(-list.content-y / root.row-height) - 1);
 	property <int> first-item: root.first-row * root.columns;
-	property <int> tile-count: (ceil(root.height / root.row-height) + 1) * root.columns;
+	property <int> tile-count: (ceil(root.height / root.row-height) + 3) * root.columns;
 
 	function noteShown() {
 		ShownTiles.first = root.first-item;
@@ -144,14 +144,33 @@ component MusicList {
 	changed first-item => { root.noteShown(); }
 	changed tile-count => { root.noteShown(); }
 
+	property <bool> is-moving;
+	property <bool> stops-glide;
+
+	// A list only passes a touch on after 100 ms, so it must still count as moving then
+	settle := Timer {
+		interval: 200ms;
+		running: root.is-moving;
+		triggered => { root.is-moving = false; }
+	}
+
 	list := Flickable {
+		changed content-y => {
+			root.is-moving = true;
+			settle.restart();
+		}
 		content-width: self.width;
 		content-height: ceil(root.items.length / root.columns) * root.row-height + root.gap;
 
 		for slot in root.tile-count: Tile {
-			property <int> index: root.first-item + slot;
+			property <int> wanted-index: root.first-item + mod(slot - root.first-item, root.tile-count);
+			// Set and not bound, because a binding draws the tile again even when its result is the same
+			property <int> index;
+			init => { self.index = self.wanted-index; }
+			changed wanted-index => { self.index = self.wanted-index; }
 			property <MusicItem> item: root.items[self.index];
 
+			cache-rendering-hint: true;
 			visible: self.index < root.items.length;
 			x: 16px + mod(self.index, root.columns) * (root.tile-width + root.gap);
 			y: floor(self.index / root.columns) * root.row-height;
@@ -164,7 +183,12 @@ component MusicList {
 			detail: self.item.song-count > 0 ? self.item.song-count : "";
 			is-active: root.current.title != "" && self.item.kind == root.current.kind && self.item.name == root.current.name && self.item.artist == root.current.artist;
 			enabled: !root.is-switching && (self.item.kind != MusicKind.playlist || self.item.song-count > 0);
-			clicked => { root.play(self.item); }
+			touched => { root.stops-glide = root.is-moving; }
+			clicked => {
+				if (!root.stops-glide) {
+					root.play(self.item);
+				}
+			}
 		}
 	}
 }

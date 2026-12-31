@@ -87,6 +87,7 @@ export component Tile {
 	in property <bool> is-active;
 	in property <bool> is-busy;
 	in property <bool> enabled: true;
+	callback touched;
 	callback clicked;
 
 	opacity: root.enabled || root.is-busy ? 1 : 0.35;
@@ -151,6 +152,11 @@ export component Tile {
 
 	touch := TouchArea {
 		enabled: root.enabled;
+		pointer-event(event) => {
+			if (event.kind == PointerEventKind.down) {
+				root.touched();
+			}
+		}
 		clicked => { root.clicked(); }
 	}
 }

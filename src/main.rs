@@ -494,6 +494,49 @@ mod tests {
 		assert!(app.get_page() == Page::Playing);
 	}
 
+	#[test]
+	fn stopsAGlidingListWithoutPlaying() {
+		let screen = Screen::new();
+		let app = &screen.app;
+		let build = |index: usize| Selection::Artist(format!("Artist {index}"));
+		app.set_artists(ModelRc::new(VecModel::from_iter(
+			(0..200).map(|index| buildMusicItem(&build(index))),
+		)));
+		app.set_all_music_count(200);
+		app.set_tab(MusicTab::Artists);
+		let played = Rc::new(Cell::new(0));
+		let count = played.clone();
+		app.on_play_music(move |_| count.set(count.get() + 1));
+		let button = PointerEventButton::Left;
+		let at = |y| slint::LogicalPosition::new(400.0, y);
+		let touch = |from: f32, to: f32| {
+			screen.window.dispatch_event(WindowEvent::PointerPressed {
+				position: at(from),
+				button,
+			});
+			for step in 1..=5 {
+				screen.wait(Duration::from_millis(12));
+				let position = at(from + (to - from) * step as f32 / 5.0);
+				screen.window.dispatch_event(WindowEvent::PointerMoved { position });
+			}
+			screen.window.dispatch_event(WindowEvent::PointerReleased {
+				position: at(to),
+				button,
+			});
+		};
+		let glide = |frames| (0..frames).for_each(|_| screen.wait(Duration::from_millis(16)));
+
+		glide(5);
+		touch(300.0, 150.0);
+		glide(10);
+		touch(200.0, 200.0);
+		glide(60);
+		assert_eq!(played.get(), 0, "a touch that stops the list should not play");
+		touch(200.0, 200.0);
+		glide(20);
+		assert_eq!(played.get(), 1, "a touch on a resting list should play");
+	}
+
 	fn buildSongs(files: &[&str]) -> Vec<Subject> {
 		let build = |file: &&str| Subject::Song { file: file.to_string() };
 		files.iter().map(build).collect()
@@ -585,7 +628,7 @@ mod tests {
 		let newest = readNewest().unwrap();
 		assert_eq!(newest.len(), count - 1, "a cover on the screen does not load again");
 
-		screen.drag(200.0, 320.0, 120.0);
+		screen.drag(200.0, 320.0, 40.0);
 		let newest = readNewest().unwrap();
 		let first = app.global::<ShownTiles>().get_first() as usize;
 		assert!(first > 3);
