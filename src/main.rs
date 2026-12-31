@@ -255,12 +255,16 @@ fn showCover(app: &App, subject: &Subject, cover: cover::Pixels) {
 
 fn connectScreen(app: &App, config: &config::Config) {
 	// The app may have stopped while the screen was asleep
-	setBacklight(Path::new(BACKLIGHTS), true);
+	let (brightness, dim_brightness) = (config.brightness, config.dim_brightness);
+	setBacklight(Path::new(BACKLIGHTS), brightness);
 	app.set_sleep_after(i64::from(config.sleep_minutes) * 60_000);
-	app.on_set_screen_power(|is_on| {
+	app.on_set_dim(move |is_dim| {
+		setBacklight(Path::new(BACKLIGHTS), if is_dim { dim_brightness } else { brightness });
+	});
+	app.on_set_screen_power(move |is_on| {
 		#[cfg(target_os = "linux")]
 		display::setDisplayPower(is_on);
-		setBacklight(Path::new(BACKLIGHTS), is_on);
+		setBacklight(Path::new(BACKLIGHTS), if is_on { brightness } else { 0 });
 	});
 
 	app.set_shows_status_bar(ScreenSwitch::StatusBar.read(&config.data_dir));
@@ -929,6 +933,8 @@ mod tests {
 		let config = config::Config {
 			rotation: 0,
 			sleep_minutes: 0,
+			brightness: 100,
+			dim_brightness: 15,
 			data_dir: folder.clone(),
 			airplay_name: String::new(),
 			web_port: None,
@@ -976,6 +982,74 @@ mod tests {
 		app.set_is_scanning(false);
 		screen.tap(300.0, 180.0);
 		assert_eq!(scans.get(), 1);
+	}
+
+	#[test]
+	fn dimsWithoutTouchAndWakesWithoutPressing() {
+		let screen = Screen::new();
+		let app = &screen.app;
+		app.set_sleep_after(600_000);
+		app.set_is_playing(true);
+		let dims = Rc::new(std::cell::RefCell::new(Vec::new()));
+		let seen = dims.clone();
+		app.on_set_dim(move |is_dim| seen.borrow_mut().push(is_dim));
+		let wait = |seconds: u64| screen.wait(Duration::from_secs(seconds));
+
+		wait(50);
+		screen.tap(400.0, 250.0);
+		wait(50);
+		assert!(dims.borrow().is_empty(), "a touch should restart the wait");
+		wait(20);
+		assert_eq!(*dims.borrow(), [true]);
+		wait(3600);
+		assert!(!app.get_is_asleep(), "the screen should stay on while music plays");
+		assert_eq!(*dims.borrow(), [true]);
+
+		screen.tap(70.0, 324.0);
+		assert_eq!(*dims.borrow(), [true, false]);
+		assert!(
+			app.get_page() == Page::Music,
+			"the first touch should only wake the screen"
+		);
+		screen.tap(70.0, 324.0);
+		assert!(app.get_page() == Page::Settings);
+		wait(70);
+		assert_eq!(*dims.borrow(), [true, false, true], "it should dim again");
+
+		app.set_is_playing(false);
+		wait(1);
+		app.set_is_playing(true);
+		wait(1);
+		assert_eq!(
+			dims.borrow().len(),
+			3,
+			"a pause from a phone should not light the screen"
+		);
+		app.set_is_playing(false);
+		wait(300);
+		let position = slint::LogicalPosition::new(400.0, 340.0);
+		let button = PointerEventButton::Left;
+		screen
+			.window
+			.dispatch_event(WindowEvent::PointerPressed { position, button });
+		screen
+			.window
+			.dispatch_event(WindowEvent::PointerReleased { position, button });
+		wait(400);
+		assert!(
+			!app.get_is_asleep(),
+			"waking a dim screen should restart the wait for sleep"
+		);
+		wait(300);
+		assert!(app.get_is_asleep());
+		app.set_is_playing(true);
+		wait(1);
+		assert!(!app.get_is_asleep());
+		assert_eq!(
+			dims.borrow().last(),
+			Some(&false),
+			"music should light the screen again"
+		);
 	}
 
 	#[test]

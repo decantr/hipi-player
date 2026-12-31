@@ -3,6 +3,9 @@ rotation = 0
 data_dir = "data"
 # The screen turns off after this long without music or touch. 0 keeps it on
 sleep_minutes = 10
+# The light of the screen in percent, normally and after a minute without touch
+brightness = 100
+dim_brightness = 15
 # The name in the AirPlay list. Leave it out to turn AirPlay off
 airplay_name = "hi-pi"
 # The page to control the music from a phone, with no password. Leave it out to turn the page off

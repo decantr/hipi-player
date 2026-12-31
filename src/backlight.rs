@@ -1,15 +1,16 @@
 use std::fs;
+use std::io;
 use std::path::Path;
 
-pub fn setBacklight(folder: &Path, is_on: bool) {
+pub fn setBacklight(folder: &Path, percent: u32) {
 	let Ok(entries) = fs::read_dir(folder) else { return };
 	for screen in entries.flatten().map(|entry| entry.path()) {
-		let level = if is_on {
-			fs::read_to_string(screen.join("max_brightness"))
-		} else {
-			Ok("0".to_string())
-		};
-		if let Err(error) = level.and_then(|level| fs::write(screen.join("brightness"), level.trim())) {
+		let result = fs::read_to_string(screen.join("max_brightness")).and_then(|highest| {
+			let highest: u32 = highest.trim().parse().map_err(io::Error::other)?;
+			let level = (highest * percent).div_ceil(100);
+			fs::write(screen.join("brightness"), level.to_string())
+		});
+		if let Err(error) = result {
 			eprintln!("!! could not set the backlight: {error}");
 		}
 	}
@@ -20,15 +21,15 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn turnsScreensOffAndOn() {
+	fn setsTheBrightness() {
 		let folder = std::env::temp_dir().join(format!("hi-pi-backlight-{}", std::process::id()));
 		let screen = folder.join("panel");
 		fs::create_dir_all(&screen).unwrap();
 		fs::write(screen.join("max_brightness"), "31\n").unwrap();
-		setBacklight(&folder, false);
-		assert_eq!(fs::read_to_string(screen.join("brightness")).unwrap(), "0");
-		setBacklight(&folder, true);
-		assert_eq!(fs::read_to_string(screen.join("brightness")).unwrap(), "31");
+		for (percent, level) in [(0, "0"), (1, "1"), (15, "5"), (100, "31")] {
+			setBacklight(&folder, percent);
+			assert_eq!(fs::read_to_string(screen.join("brightness")).unwrap(), level);
+		}
 		fs::remove_dir_all(&folder).unwrap();
 	}
 }

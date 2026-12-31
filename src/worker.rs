@@ -1905,6 +1905,8 @@ done
 		let config = Config {
 			rotation: 0,
 			sleep_minutes: 0,
+			brightness: 100,
+			dim_brightness: 15,
 			airplay_name: String::new(),
 			web_port: None,
 			data_dir: folder.clone(),
@@ -1944,6 +1946,8 @@ done
 		let config = Config {
 			rotation: 0,
 			sleep_minutes: 0,
+			brightness: 100,
+			dim_brightness: 15,
 			airplay_name: String::new(),
 			web_port: None,
 			data_dir: folder.clone(),
@@ -2002,6 +2006,8 @@ done
 		let config = Config {
 			rotation: 0,
 			sleep_minutes: 0,
+			brightness: 100,
+			dim_brightness: 15,
 			airplay_name: String::new(),
 			web_port: None,
 			data_dir: folder.join("data"),
@@ -2093,6 +2099,8 @@ done
 		let config = Config {
 			rotation: 0,
 			sleep_minutes: 0,
+			brightness: 100,
+			dim_brightness: 15,
 			airplay_name: "Test".into(),
 			web_port: None,
 			data_dir: folder.join("data"),

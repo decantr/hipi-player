@@ -961,6 +961,7 @@ export component App inherits Window {
 	in property <duration> sleep-after;
 	out property <bool> is-asleep;
 	property <bool> is-screen-off;
+	property <bool> is-dim;
 	in-out property <Page> page: Page.music;
 	callback play-music(MusicItem);
 	callback play-song(string);
@@ -972,6 +973,7 @@ export component App inherits Window {
 	callback rescan;
 	callback stop-airplay;
 	callback set-screen-power(bool);
+	callback set-dim(bool);
 	callback status-bar-changed(bool);
 	callback home-changed(bool);
 	callback load-covers;
@@ -993,9 +995,21 @@ export component App inherits Window {
 		triggered => { root.is-asleep = true; }
 	}
 
+	dim-timer := Timer {
+		interval: 60s;
+		running: !root.is-dim && !root.is-asleep;
+		triggered => {
+			root.is-dim = true;
+			root.set-dim(true);
+		}
+	}
+
 	function noteActivity() {
 		if (idle-timer.running) {
 			idle-timer.restart();
+		}
+		if (dim-timer.running) {
+			dim-timer.restart();
 		}
 	}
 
@@ -1015,10 +1029,14 @@ export component App inherits Window {
 			root.set-screen-power(true);
 		}
 		root.is-asleep = false;
+		if (root.is-dim) {
+			root.is-dim = false;
+			root.set-dim(false);
+		}
 	}
 
 	changed is-playing => {
-		if (root.is-playing) {
+		if (root.is-playing && root.is-asleep) {
 			root.wake();
 		}
 	}
@@ -1200,8 +1218,8 @@ export component App inherits Window {
 		}
 	}
 
-	if root.is-asleep: Rectangle {
-		background: black;
+	if root.is-asleep || root.is-dim: Rectangle {
+		background: root.is-asleep ? black : transparent;
 
 		TouchArea {
 			mouse-cursor: MouseCursor.none;

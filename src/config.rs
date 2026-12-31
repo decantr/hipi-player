@@ -9,6 +9,10 @@ pub struct Config {
 	pub rotation: u16,
 	#[serde(default = "defaultSleepMinutes")]
 	pub sleep_minutes: u32,
+	#[serde(default = "defaultBrightness")]
+	pub brightness: u32,
+	#[serde(default = "defaultDimBrightness")]
+	pub dim_brightness: u32,
 	#[serde(default = "defaultDataDir")]
 	pub data_dir: PathBuf,
 	#[serde(default)]
@@ -42,6 +46,14 @@ fn defaultSleepMinutes() -> u32 {
 	10
 }
 
+fn defaultBrightness() -> u32 {
+	100
+}
+
+fn defaultDimBrightness() -> u32 {
+	15
+}
+
 fn defaultDataDir() -> PathBuf {
 	PathBuf::from("/var/lib/hi-pi")
 }
@@ -66,6 +78,11 @@ fn parseConfig(text: &str) -> Result<Config, String> {
 	let config: Config = toml::from_str(text).map_err(|error| error.to_string())?;
 	if ![0, 90, 180, 270].contains(&config.rotation) {
 		return Err(format!("rotation must be 0, 90, 180 or 270, not {}", config.rotation));
+	}
+	for level in [config.brightness, config.dim_brightness] {
+		if !(1..=100).contains(&level) {
+			return Err(format!("brightness must be from 1 to 100, not {level}"));
+		}
 	}
 	for dac in &config.dacs {
 		if let Some(level) = dac.level.as_ref().filter(|level| !isLevel(level)) {
@@ -112,6 +129,9 @@ mod tests {
 	fn rejectsBadValues() {
 		let source = |name: &str| format!("[[sources]]\nname = \"{name}\"\npath = \"/a\"\n");
 		assert!(parseConfig(&format!("rotation = 45\n{}", source("USB"))).is_err());
+		for line in ["brightness = 0", "brightness = 101", "dim_brightness = 0"] {
+			assert!(parseConfig(&format!("{line}\n{}", source("USB"))).is_err(), "{line}");
+		}
 		assert!(parseConfig(&source("a/b")).is_err());
 		assert!(parseConfig(&source("..")).is_err());
 		assert!(parseConfig(&(source("USB") + &source("USB"))).is_err());
