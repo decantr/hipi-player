@@ -27,6 +27,9 @@ const START_LIMIT: Duration = Duration::from_millis(200);
 const TAILSCALE_SOCKET: &str = "/run/tailscale/tailscaled.sock";
 // Plugging in a USB device can make the Pi drop the music drive for a few seconds
 const DROPOUT_LIMIT: Duration = Duration::from_secs(8);
+// The share connects a few seconds after the player starts, and that is no reason for a notice
+const NETWORK_GRACE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+const NETWORK_NOTICE_TIME: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 60 });
 // Nothing tells the Pi when songs change on another computer
 const NETWORK_SCAN_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const MAX_RESUME_TRIES: u32 = 10;
@@ -264,6 +267,7 @@ pub struct Worker<P: Fn(Update)> {
 	fader: Option<Fader>,
 	fetcher: Sender<PathBuf>,
 	lost_since: Option<Instant>,
+	network_lost_since: Option<Instant>,
 	resume_point: Option<(String, u32)>,
 	resume_tries: u32,
 	airplay: Option<AirPlay>,
@@ -309,6 +313,7 @@ impl<P: Fn(Update)> Worker<P> {
 			fader: None,
 			fetcher: startFetcher(),
 			lost_since: None,
+			network_lost_since: None,
 			resume_point: None,
 			resume_tries: 0,
 			airplay: None,
@@ -709,6 +714,11 @@ impl<P: Fn(Update)> Worker<P> {
 			has_airplay: self.airplay.as_ref().is_some_and(AirPlay::isConnected),
 			has_tailscale: has_network && tailscale::isOnline(Path::new(TAILSCALE_SOCKET)),
 		};
+		if has_network && !isShareLost(&status.sources) {
+			self.network_lost_since = None;
+		} else {
+			self.network_lost_since.get_or_insert_with(Instant::now);
+		}
 		if self.status.as_ref() != Some(&status) {
 			self.status = Some(status.clone());
 			(self.publish)(Update::Status(status));
@@ -1386,6 +1396,11 @@ impl<P: Fn(Update)> Worker<P> {
 	}
 
 	fn updateNotice(&mut self, status: &Fields) {
+		let has_network = self.status.as_ref().is_some_and(|status| status.has_network);
+		let network_notice = self
+			.network_lost_since
+			.map_or("", |lost_since| describeNetwork(has_network, lost_since.elapsed()));
+		let error = getField(status, "error").filter(|error| !self.isAboutMissingSource(error));
 		let notice = if self.current.is_none() {
 			"No DAC is connected".to_string()
 		} else if self.lost_since.is_some() {
@@ -1393,12 +1408,20 @@ impl<P: Fn(Update)> Worker<P> {
 		} else if self.available.is_empty() {
 			let names: Vec<_> = self.config.sources.iter().map(|source| source.name.as_str()).collect();
 			format!("No music found. Connect: {}", names.join(", "))
-		} else if let Some(error) = getField(status, "error") {
-			error.to_string()
+		} else if !network_notice.is_empty() {
+			network_notice.to_string()
 		} else {
-			String::new()
+			error.unwrap_or_default().to_string()
 		};
 		self.showNotice(notice);
+	}
+
+	// MPD keeps the error of a song that it could not open, long after the next song plays
+	fn isAboutMissingSource(&self, error: &str) -> bool {
+		self.config
+			.sources
+			.iter()
+			.any(|source| !self.available.contains(&source.name) && error.contains(&format!("/{}/", source.name)))
 	}
 
 	fn loadLibrary(&mut self) -> Result<(), Error> {
@@ -1508,6 +1531,20 @@ fn formatUptime(seconds: u64) -> String {
 		(0, 0, minutes) => format!("Up {minutes}m"),
 		(0, hours, minutes) => format!("Up {hours}h {minutes}m"),
 		(days, hours, _) => format!("Up {days}d {hours}h"),
+	}
+}
+
+fn isShareLost(sources: &[SourceStatus]) -> bool {
+	sources.iter().any(|source| source.is_network && !source.is_available)
+}
+
+fn describeNetwork(has_network: bool, lost_for: Duration) -> &'static str {
+	if lost_for < NETWORK_GRACE || lost_for > NETWORK_GRACE + NETWORK_NOTICE_TIME {
+		""
+	} else if has_network {
+		"The network music is not reachable"
+	} else {
+		"The network is disconnected"
 	}
 }
 
@@ -1826,6 +1863,25 @@ mod tests {
 	}
 
 	#[test]
+	fn tellsALostShareFromALostDrive() {
+		let source = |is_network, is_available| SourceStatus {
+			is_network,
+			is_available,
+		};
+		assert!(isShareLost(&[source(false, true), source(true, false)]));
+		assert!(!isShareLost(&[source(false, false), source(true, true)]));
+	}
+
+	#[test]
+	fn describesALostNetworkForAWhile() {
+		let end = NETWORK_GRACE + NETWORK_NOTICE_TIME;
+		assert_eq!(describeNetwork(false, Duration::ZERO), "");
+		assert_eq!(describeNetwork(false, NETWORK_GRACE), "The network is disconnected");
+		assert_eq!(describeNetwork(true, end), "The network music is not reachable");
+		assert_eq!(describeNetwork(true, end + TICK), "");
+	}
+
+	#[test]
 	fn findsDefaultRoute() {
 		let header = "Iface\tDestination\tGateway\n";
 		assert!(hasDefaultRoute(&format!("{header}eth0\t00000000\t0100000A\n")));
@@ -2050,6 +2106,9 @@ done
 		harness.waitForSong("music from the drive", |playing| {
 			playing.is_playing && isInSource(&playing.file, "USB")
 		});
+		let isUnreachable =
+			|update: &Update| matches!(update, Update::Notice(notice) if notice.contains("not reachable"));
+		harness.waitFor("a notice about the share", isUnreachable);
 
 		fs::rename(folder.join("off"), folder.join("share")).unwrap();
 		harness.waitFor("songs from both again", hasSongs(12));
@@ -2077,6 +2136,12 @@ done
 		harness.waitForSong("the next song from the drive", |playing| {
 			playing.is_playing && isInSource(&playing.file, "USB")
 		});
+		harness.waitFor("a notice each time the share is lost", isUnreachable);
+		let next = harness.waitFor("the end of the notice", |update| matches!(update, Update::Notice(_)));
+		assert!(
+			matches!(&next, Update::Notice(notice) if notice.is_empty()),
+			"MPD still has an error about the lost song"
+		);
 
 		harness.requests.send(Request::Quit).unwrap();
 		thread.join().unwrap();
