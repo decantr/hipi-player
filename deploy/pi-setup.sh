@@ -324,8 +324,9 @@ addPlayerService() {
 		Environment=SLINT_SCALE_FACTOR=2
 		Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$player_uid/bus
 		LimitRTPRIO=5
-		# Stops MPD with SIGKILL, because with SIGTERM it saves an unfinished scan and forgets songs
-		KillMode=mixed
+		# MPD quits when the player dies, and then saves an unfinished scan and forgets songs. This leaves it no time
+		KillSignal=SIGKILL
+		SuccessExitStatus=SIGKILL
 		# For the web page on port 80
 		AmbientCapabilities=CAP_NET_BIND_SERVICE
 		Restart=always
@@ -487,6 +488,49 @@ rotateBootText() {
 	sed -i '1s/$/ fbcon=rotate:1/' "$1"
 }
 
+# Keeps the player and the Tailscale login writable when the system is read-only
+useDataPartition() {
+	device=/dev/mmcblk0p3
+	if [ ! -b "$device" ]; then
+		_info "the card has no third partition, so the player stays on the system partition"
+		return
+	fi
+	grep -q '^LABEL=hi-pi-data' /etc/fstab && return
+	player_home=$(getent passwd "$player_user" | cut -d: -f6)
+	if [ -z "$(blkid -s TYPE -o value "$device")" ]; then
+		mkfs.ext4 -q -L hi-pi-data "$device" || _error "could not format $device"
+	fi
+	[ "$(blkid -s LABEL -o value "$device")" = hi-pi-data ] || _error "$device holds something else"
+	record "data partition in /etc/fstab"
+	mkdir -p /data "$player_home/hi-pi"
+	mountpoint -q /data || mount -o noatime "$device" /data || _error "could not mount $device"
+	systemctl stop hi-pi.service tailscaled.service
+	rsync -a --delete "$player_home/hi-pi" /data/ && rsync -a --delete /var/lib/tailscale /data/ \
+		|| _error "could not copy to $device"
+	chown "$player_user:" /data/hi-pi
+	# With these folders in /etc/fstab, the player and Tailscale do not start when the partition is damaged
+	addFile /etc/systemd/system/hi-pi-data.service <<-EOF
+		[Unit]
+		Description=Folders on the data partition
+		After=data.mount
+		Before=hi-pi.service tailscaled.service
+
+		[Service]
+		Type=oneshot
+		RemainAfterExit=yes
+		ExecCondition=mountpoint -q /data
+		ExecStart=mount --bind /data/hi-pi $player_home/hi-pi
+		ExecStart=mount --bind /data/tailscale /var/lib/tailscale
+
+		[Install]
+		WantedBy=multi-user.target
+	EOF
+	echo "LABEL=hi-pi-data /data ext4 noatime,nofail,errors=remount-ro,x-systemd.device-timeout=10s 0 2" >>/etc/fstab
+	systemctl daemon-reload
+	systemctl enable --now hi-pi-data.service || _error "could not use the folders of $device"
+	systemctl start tailscaled.service hi-pi.service
+}
+
 lockBoot() {
 	# The Pi cannot start without these files, and a power cut can damage a writable FAT partition
 	if ! grep -qE '^[^#]+[[:space:]]/boot/firmware[[:space:]]+vfat[[:space:]]+([^[:space:]]+,)?ro[,[:space:]]' /etc/fstab; then
@@ -524,6 +568,7 @@ setup() {
 		record "linger $player_user"
 		loginctl enable-linger "$player_user"
 	fi
+	useDataPartition
 	rotateBootText /boot/firmware/cmdline.txt
 	lockBoot
 	_info "setup done, now restart the Pi, then run: make pi-tailscale and make deploy"
